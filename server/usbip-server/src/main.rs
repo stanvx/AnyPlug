@@ -336,6 +336,7 @@ async fn run() -> UsbIpResult<()> {
         require_pairing: !(cli.allow_unpaired || cli.no_confirm),
         allow_plaintext: cli.allow_plaintext,
         encryption_enabled: cli.encrypt,
+        name: None,
         state_dir: None,
         tcp_nodelay: true,
         max_bandwidth: BandwidthLimit::unlimited(),

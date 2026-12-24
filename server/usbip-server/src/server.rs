@@ -84,6 +84,8 @@ pub struct ServerConfig {
     pub allow_plaintext: bool,
     /// Refuse everything that is not encrypted. Overrides both of the above.
     pub encryption_enabled: bool,
+    /// Name shown to clients that pair, by default the host name.
+    pub name: Option<String>,
     /// Where the keys are, by default [`usbip_core::state::default_path`].
     pub state_dir: Option<PathBuf>,
     pub tcp_nodelay: bool,
@@ -102,6 +104,7 @@ impl Default for ServerConfig {
             require_pairing: true,
             allow_plaintext: false,
             encryption_enabled: false,
+            name: None,
             state_dir: None,
             tcp_nodelay: true,
             max_bandwidth: BandwidthLimit::unlimited(),
@@ -521,7 +524,8 @@ impl Connection {
         let op = read_op(&mut stream).await?;
         match (op.code.get(), &self.keyring) {
             (OP_REQ_PAIR, Some(keyring)) => {
-                pair(&mut stream, keyring).await?;
+                let name = self.config.name.clone().unwrap_or_else(own_name);
+                pair(&mut stream, keyring, &name).await?;
                 Ok(None)
             },
             (OP_REQ_SESSION, Some(keyring)) => {
@@ -651,8 +655,8 @@ impl Connection {
 }
 
 /// Pairing attempts are logged, since failed ones may be an attack.
-async fn pair(stream: &mut TcpStream, keyring: &Keyring) -> UsbIpResult<()> {
-    match server_pair(stream, keyring, &own_name()).await? {
+async fn pair(stream: &mut TcpStream, keyring: &Keyring, name: &str) -> UsbIpResult<()> {
+    match server_pair(stream, keyring, name).await? {
         Ok(client) => {
             info!(name = %client.name, fingerprint = %client.key.fingerprint(), "paired a client");
         },
