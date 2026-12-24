@@ -38,6 +38,7 @@ use crate::exports::{ExportGuard, ExportRegistry};
 use crate::hotplug::{HotplugEvent, HotplugMonitor};
 use crate::importer::build_remote_importer;
 use crate::metrics;
+use crate::outbox::WireSink;
 use crate::session;
 use crate::usb::UsbDeviceManager;
 use crate::usb_backend::{UsbBackend, UsbSession};
@@ -405,7 +406,7 @@ impl Connection {
     ) -> UsbIpResult<()>
     where
         R: AsyncRead + Unpin,
-        W: AsyncWrite + Unpin,
+        W: AsyncWrite + WireSink + Unpin,
     {
         let cancel = self.shutdown.child_token();
         let (export, entry) = match self.open_export(busid, peer, cancel.clone()).await {
@@ -416,7 +417,7 @@ impl Connection {
                 return writer.write_all(reply.as_bytes()).await;
             },
         };
-        info!(%busid, encrypted = matches!(writer, WireWriter::Secure(_)), "device imported");
+        info!(%busid, encrypted = writer.is_encrypted(), "device imported");
 
         let bandwidth =
             self.config.per_client_bandwidth.unwrap_or(self.config.max_bandwidth).into_bucket();
