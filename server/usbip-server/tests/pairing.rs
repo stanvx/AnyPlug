@@ -87,6 +87,24 @@ async fn with_the_flag_anybody_is_served_and_paired_clients_stay_encrypted() {
 }
 
 #[tokio::test]
+async fn a_lost_connection_is_reimported_once() {
+    for paired in [false, true] {
+        let setup = Setup::new(open_to_all()).await;
+        let client = if paired { setup.paired().await } else { setup.client() };
+        let imported = within(client.import_device(setup.server.addr, "1-1")).await.unwrap();
+        setup.kernel.cut();
+        eventually("device is attached again", || {
+            setup.kernel.attach_count() == 2 && setup.kernel.attached() == 1
+        })
+        .await;
+        assert_eq!(setup.kernel.is_unix(1), paired);
+        exchange(&setup.kernel, &setup.dev).await;
+        within(imported.detach()).await;
+        assert_eq!((setup.kernel.attach_count(), setup.kernel.attached()), (2, 0));
+    }
+}
+
+#[tokio::test]
 async fn encryption_wins_over_the_flags() {
     let config = ServerConfig { encryption_enabled: true, allow_plaintext: true, ..open_to_all() };
     let setup = Setup::new(config).await;
