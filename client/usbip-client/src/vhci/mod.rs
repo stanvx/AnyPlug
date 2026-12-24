@@ -21,6 +21,18 @@ use usbip_core::protocol::UsbIpDeviceEntry;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vhci_linux;
+// The parts free of macOS calls are tested everywhere.
+#[cfg(target_os = "macos")]
+mod vhci_macos;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod vhci_macos_ci;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod vhci_macos_engine;
+#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod vhci_macos_session;
 #[cfg(windows)]
 mod vhci_windows;
 // Free of Windows calls, so that its tests run everywhere.
