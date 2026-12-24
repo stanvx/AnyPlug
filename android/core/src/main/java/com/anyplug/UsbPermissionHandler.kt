@@ -1,5 +1,6 @@
 package com.anyplug
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -11,7 +12,7 @@ import android.os.Build
 import android.util.Log
 
 /** The intent action for requesting USB device permission. */
-private const val ACTION_USB_PERMISSION = "android.hardware.usb.action.USB_PERMISSION"
+private const val ACTION_USB_PERMISSION = "com.anyplug.action.USB_PERMISSION"
 
 /**
  * Handles the USB permission request flow via [UsbManager.requestPermission].
@@ -42,7 +43,7 @@ class UsbPermissionHandler(private val context: Context) {
             if (ACTION_USB_PERMISSION != intent.action) return
 
             synchronized(this@UsbPermissionHandler) {
-                val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                val device = intent.usbDeviceExtra()
                 val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
 
                 // Only handle the device we asked about
@@ -63,6 +64,7 @@ class UsbPermissionHandler(private val context: Context) {
      * Only one permission request can be in flight at a time. If a request is
      * already pending, this call is a no-op.
      */
+    @SuppressLint("MutableImplicitPendingIntent") // Explicit through setPackage().
     fun requestPermission(device: UsbDevice, onResult: (Boolean) -> Unit) {
         synchronized(this) {
             if (pendingRequest != null) {
@@ -75,12 +77,21 @@ class UsbPermissionHandler(private val context: Context) {
             registerReceiver()
 
             val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+            // The system adds the user's answer to this intent as extras, which
+            // only works if it is mutable. Android 14 requires a mutable intent
+            // to be explicit, hence the package.
             val intent = Intent(ACTION_USB_PERMISSION)
+            intent.setPackage(context.packageName)
+            val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE
+            } else {
+                0
+            }
             val pendingIntent = PendingIntent.getBroadcast(
                 context,
                 PERMISSION_REQUEST_CODE,
                 intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                mutable or PendingIntent.FLAG_UPDATE_CURRENT,
             )
 
             usbManager.requestPermission(device, pendingIntent)

@@ -1,17 +1,16 @@
 package com.anyplug
 
 /**
- * Interface for managing power wake lock during USB/IP URB transfers.
+ * Keeps the CPU and the Wi-Fi radio responsive while a client is using a
+ * shared device. Without a client neither is held, so sharing an idle device
+ * costs little battery.
  *
- * Implemented by AnyPlugService to provide CPU wake lock
- * scoped to individual URB transfers rather than the whole session.
- * This allows the CPU to sleep between transfers, saving power
- * on TV and mobile devices.
+ * Calls are idempotent: a second acquire does not need a second release.
  */
 interface WakeLockManager {
-    /** Acquire wake lock before a URB transfer. */
+    /** A client has imported the device. */
     fun acquireTransferWakeLock()
 
-    /** Release wake lock after a URB transfer completes. */
+    /** The client has gone. */
     fun releaseTransferWakeLock()
 }

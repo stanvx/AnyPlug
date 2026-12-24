@@ -19,7 +19,7 @@ class ServerAdvertiser(private val context: Context) {
     @Volatile
     private var isRegistered = false
 
-    fun register(deviceName: String, vid: Int, pid: Int, port: Int = 3240) {
+    fun register(deviceName: String, vid: Int, pid: Int, busId: String, port: Int = 3240) {
         if (isRegistered || nsdManager == null) return
 
         val hexVid = String.format("%04x", vid)
@@ -30,10 +30,10 @@ class ServerAdvertiser(private val context: Context) {
             serviceName = "AnyPlug-${Build.MODEL.take(16).trim()}"
             serviceType = "_usbip._tcp"
             setPort(port)
-            setAttribute("devices", "$hexVid:$hexPid:1-1:$sanitizedName")
+            setAttribute("devices", "$hexVid:$hexPid:$busId:$sanitizedName")
             setAttribute("vid", hexVid)
             setAttribute("pid", hexPid)
-            setAttribute("bus", "1-1")
+            setAttribute("bus", busId)
             setAttribute("name", sanitizedName)
             setAttribute("version", "1.1.1")
             setAttribute("platform", "Android")

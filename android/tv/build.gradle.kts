@@ -15,7 +15,7 @@ android {
 
     defaultConfig {
         applicationId = "com.anyplug.tv"
-        minSdk = 21
+        minSdk = 26
         targetSdk = 34
         versionCode = 2
         versionName = "0.5.0"
@@ -61,6 +61,10 @@ android {
         kotlinCompilerExtensionVersion = "1.5.5"
     }
 
+    lint {
+        textReport = true
+    }
+
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
@@ -69,7 +73,7 @@ android {
 }
 
 dependencies {
-    // Shared core (service, bridge, Rust JNI, models)
+    // Shared core (service, client/server, models)
     implementation(project(":core"))
 
     // Compose BOM

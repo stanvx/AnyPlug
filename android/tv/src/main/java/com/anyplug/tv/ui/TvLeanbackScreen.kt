@@ -3,7 +3,6 @@ package com.anyplug.tv.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,9 +29,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.anyplug.client.ClientSupport
 import com.anyplug.model.DiscoveredServer
 import com.anyplug.model.LocalUsbDevice
-import com.anyplug.model.RemoteDevice
 
 /**
  * TV-optimised main screen for AnyPlug TV.
@@ -54,6 +53,7 @@ fun TvLeanbackScreen(
     isServiceRunning: Boolean,
     serviceModeText: String,
     sharedDeviceName: String = "",
+    clientSupport: ClientSupport = ClientSupport.SHARE_ONLY,
 ) {
     var showStorageWarning by remember { mutableStateOf<LocalUsbDevice?>(null) }
     val scrollState = rememberScrollState()
@@ -135,68 +135,18 @@ fun TvLeanbackScreen(
         Spacer(modifier = Modifier.height(48.dp))
 
         // ── Client section ─────────────────────────────────────
-        TvSectionHeader("Client — Connect to Remote Server")
+        // Says what this device can do before offering any way to connect.
+        TvSectionHeader(clientSupport.title)
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        if (discoveredServers.isEmpty()) {
-            TvEmptyState(
-                message = "No USB/IP servers found. Ensure mDNS is enabled " +
-                    "on the network.",
-            )
-        } else {
-            TvFocusGroup {
-                discoveredServers.forEach { server ->
-                    TvCard {
-                        Column(modifier = Modifier.padding(20.dp)) {
-                            Text(
-                                text = server.host,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(bottom = 8.dp),
-                            )
+        TvEmptyState(message = clientSupport.message)
 
-                            server.devices.forEach { device ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = "${device.name} (${device.busId})",
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(end = 16.dp),
-                                    )
-                                    TvButton(
-                                        label = "Connect",
-                                        onClick = {
-                                            onConnectToServer(server.host, device.busId)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if (clientSupport.canConnect) {
+            Spacer(modifier = Modifier.height(40.dp))
+
+            TvClientSection(discoveredServers, onConnectToServer)
         }
-
-        Spacer(modifier = Modifier.height(40.dp))
-
-        // ── Manual connection ──────────────────────────────────
-        TvSectionHeader("Manual Connection")
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        TvConnectionInput(
-            onConnect = { host, busId ->
-                onConnectToServer(host, busId)
-            },
-        )
 
         Spacer(modifier = Modifier.height(64.dp))
     }
@@ -230,4 +180,70 @@ fun TvLeanbackScreen(
             },
         )
     }
+}
+
+/** Servers to connect to, for devices where that can work at all. */
+@Composable
+private fun TvClientSection(
+    discoveredServers: List<DiscoveredServer>,
+    onConnectToServer: (host: String, busId: String) -> Unit,
+) {
+    TvSectionHeader("Client — Connect to Remote Server")
+
+    Spacer(modifier = Modifier.height(16.dp))
+
+    if (discoveredServers.isEmpty()) {
+        TvEmptyState(
+            message = "No USB/IP servers found. Ensure mDNS is enabled " +
+                "on the network.",
+        )
+    } else {
+        TvFocusGroup {
+            discoveredServers.forEach { server ->
+                TvCard {
+                    Column(modifier = Modifier.padding(20.dp)) {
+                        Text(
+                            text = server.host,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+
+                        server.devices.forEach { device ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${device.name} (${device.busId})",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 16.dp),
+                                )
+                                TvButton(
+                                    label = "Connect",
+                                    onClick = {
+                                        onConnectToServer(server.host, device.busId)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(40.dp))
+
+    // ── Manual connection ──────────────────────────────────
+    TvSectionHeader("Manual Connection")
+
+    Spacer(modifier = Modifier.height(16.dp))
+
+    TvConnectionInput(onConnect = onConnectToServer)
 }

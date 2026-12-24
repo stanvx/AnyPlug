@@ -3,20 +3,27 @@ package com.anyplug
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
-import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
+import com.anyplug.client.ClientSupport
 import com.anyplug.client.UsbIpClient
+import com.anyplug.discovery.RestProbe
 import com.anyplug.discovery.ServerAdvertiser
 import com.anyplug.discovery.ServerDiscovery
+import com.anyplug.discovery.ServerEndpoint
 import com.anyplug.model.DiscoveredServer
+import com.anyplug.protocol.UsbAddress
 import com.anyplug.server.UsbIpServer
 import com.anyplug.server.UsbIpServer.UsbDeviceFilter
 import kotlinx.coroutines.*
@@ -30,9 +37,8 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * Foreground service that keeps the USB/IP connection alive.
  *
- * Runs either as server (exporting a local USB device) or client
- * (importing a remote USB device). The service holds a wake lock
- * to prevent the CPU from sleeping during active transfers.
+ * Runs either as server (exporting a local USB device) or, on rooted devices,
+ * as client (importing a remote one, see [ClientSupport]).
  */
 class AnyPlugService : LifecycleService(), WakeLockManager {
 
@@ -68,12 +74,40 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var transferWakeLock: PowerManager.WakeLock? = null
+    private var wifiLocks: List<WifiManager.WifiLock> = emptyList()
+
+    // The current runner. A background job that finishes compares itself with
+    // these to find out whether it has been replaced or stopped meanwhile.
+    @Volatile
     private var serverRunner: UsbIpServer? = null
+
+    @Volatile
     private var clientRunner: UsbIpClient? = null
 
-    enum class Mode { SERVER, CLIENT, IDLE, AWAITING_DEVICE }
+    /** The latest server or client. The next one waits for it to let go of the device. */
+    private var runnerJob: Job? = null
+
+    /** Bus ID of the shared device, or null while nothing is shared. */
+    @Volatile
+    private var sharedBusId: String? = null
+
+    /** Whether this device can use remote USB devices at all. */
+    val clientSupport: ClientSupport by lazy { ClientSupport.detect() }
+
+    enum class Mode { SERVER, CONNECTING, CLIENT, IDLE, AWAITING_DEVICE }
+
+    @Volatile
     var currentMode: Mode = Mode.IDLE
         private set
+
+    /** Works without an activity, unlike the receivers that refresh the device lists. */
+    private val detachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val device = intent.usbDeviceExtra() ?: return
+            val busId = UsbAddress.fromDeviceName(device.deviceName)?.busId
+            if (busId != null && busId == sharedBusId) onDeviceDisconnected()
+        }
+    }
 
     /** Last-shared VID/PID — used for auto-reconnect on USB re-plug. */
     private var lastSharedVid: Int = 0
@@ -83,6 +117,9 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
         private const val CHANNEL_ID = "anyplug_channel"
         private const val WAKE_LOCK_TAG = "anyplug:wakelock"
         private const val TRANSFER_WAKE_LOCK_TAG = "anyplug:transferwake"
+        private const val WIFI_LOCK_TAG = "anyplug:wifi"
+        private const val TAG = "AnyPlugService"
+        private const val API_PORT = 3241
         private const val SESSION_WAKE_LOCK_TIMEOUT_MS = 60L * 60L * 1000L
     }
 
@@ -123,17 +160,41 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
         )
         wakeLock?.setReferenceCounted(false)
 
-        // Transfer wake lock — finer granularity, acquired per-URB
+        // Held for as long as a client is connected.
         transferWakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             TRANSFER_WAKE_LOCK_TAG,
         )
-        transferWakeLock?.setReferenceCounted(true)
+        transferWakeLock?.setReferenceCounted(false)
+        wifiLocks = createWifiLocks()
 
         // mDNS LAN discovery — starts lazily via [startDiscovery] so the
         // multicast lock is not held before the user opens the client panel.
         serverDiscovery = ServerDiscovery(applicationContext, serviceScope)
         serverAdvertiser = ServerAdvertiser(applicationContext)
+        registerReceiverSafely(detachReceiver, UsbManager.ACTION_USB_DEVICE_DETACHED)
+    }
+
+    /**
+     * Without a lock, Wi-Fi power saving delays incoming packets by up to a
+     * beacon interval (about 100 ms) or more.
+     *
+     * Low-latency mode exists since Android 10 and only takes effect while
+     * the app is in the foreground with the screen on. The high-performance
+     * lock covers the rest of the time up to Android 13; later versions treat
+     * it as low-latency as well.
+     */
+    @Suppress("DEPRECATION")
+    private fun createWifiLocks(): List<WifiManager.WifiLock> {
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return emptyList()
+        val modes = mutableListOf(WifiManager.WIFI_MODE_FULL_HIGH_PERF)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            modes += WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        }
+        return modes.map { mode ->
+            wifi.createWifiLock(mode, WIFI_LOCK_TAG).apply { setReferenceCounted(false) }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -143,17 +204,12 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
         // restart the server without requiring the user to open the app.
         if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED &&
             currentMode == Mode.AWAITING_DEVICE) {
-            val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE) as? UsbDevice
-            }
+            val device = intent.usbDeviceExtra()
             if (device != null &&
                 device.vendorId == lastSharedVid &&
                 device.productId == lastSharedPid) {
                 val name = device.productName ?: device.deviceName
-                android.util.Log.i("AnyPlugService", "Reconnected: auto-restarting server for $name")
+                Log.i("AnyPlugService", "Reconnected: auto-restarting server for $name")
                 startServer(name, lastSharedVid, lastSharedPid)
             }
         }
@@ -179,7 +235,15 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
 
         startForeground(1001, notification)
 
-        return START_STICKY
+        // The work may have failed or been stopped before this ran.
+        if (currentMode == Mode.IDLE) {
+            leaveForeground()
+            stopSelf()
+        }
+
+        // A restarted process has lost the USB permission and the connection,
+        // so there would be nothing left to run.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -188,10 +252,10 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
         serverDiscovery = null
         serverAdvertiser?.unregister()
         serverAdvertiser = null
-        if (wakeLock?.isHeld == true) wakeLock?.release()
-        if (transferWakeLock?.isHeld == true) transferWakeLock?.release()
-        serverRunner?.stop()
-        clientRunner?.stop()
+        unregisterReceiver(detachReceiver)
+        stopRunners()
+        releaseSessionWakeLock()
+        releaseTransferWakeLock()
         super.onDestroy()
     }
 
@@ -203,6 +267,8 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
      * user actually opens the client panel.
      */
     fun startDiscovery() {
+        // Finding servers is pointless if none of them can be used.
+        if (!clientSupport.canConnect) return
         serverDiscovery?.start()
     }
 
@@ -220,6 +286,7 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
      * recovered. Safe to call when discovery is not running.
      */
     fun restartDiscovery() {
+        if (!clientSupport.canConnect) return
         serverDiscovery?.restart()
     }
 
@@ -238,14 +305,9 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
 
     /**
      * Returns a human-readable mode description for the StatusCard.
-     * Example: "Server — sharing USB Drive" or "Client — connected to 192.168.1.5"
+     * Example: "Server — sharing USB Drive" or "Client — using 1-1 from 192.168.1.5"
      */
-    fun getModeText(): String = when (currentMode) {
-        Mode.SERVER -> "Server — sharing $sharedDeviceName"
-        Mode.CLIENT -> "Client — connected"
-        Mode.AWAITING_DEVICE -> "Awaiting $sharedDeviceName..."
-        Mode.IDLE -> ""
-    }
+    fun getModeText(): String = modeText(currentMode, sharedDeviceName)
 
     /** The name of the device currently being exported, or empty when idle. */
     fun getSharedDeviceName(): String = sharedDeviceName
@@ -259,106 +321,111 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
         // Promote from bound-only to started+foreground so the system
         // doesn't kill the service while a USB/IP connection is live.
         startServiceCompat()
+        stopRunners()
 
-        currentMode = Mode.SERVER
-        _state.value = Mode.SERVER
-        sharedDeviceName = deviceName
         lastSharedVid = vid
         lastSharedPid = pid
-        android.util.Log.i("AnyPlugService", "startServer: $deviceName (vid=$vid pid=$pid)")
-        if (wakeLock?.isHeld == false) {
-            wakeLock?.acquire(SESSION_WAKE_LOCK_TIMEOUT_MS)
-        }
+        Log.i(TAG, "startServer: $deviceName (vid=$vid pid=$pid)")
+        acquireSessionWakeLock()
 
-        serverRunner = UsbIpServer(
+        val runner = UsbIpServer(
             context = this,
             deviceFilter = UsbDeviceFilter(vid, pid),
-            wakeLockManager = this
+            wakeLockManager = this,
         )
-        serverAdvertiser?.register(deviceName, vid, pid)
-        serviceScope.launch {
-            try {
-                serverRunner?.start()
-            } catch (e: Exception) {
-                serverAdvertiser?.unregister()
-                // SocketException on accept() means we called stop() — not an error.
-                if (e is java.net.SocketException && currentMode == Mode.IDLE) {
-                    android.util.Log.i("AnyPlugService", "Server accept() interrupted by stop()")
-                } else {
-                    android.util.Log.e("AnyPlugService", "Server failed to start", e)
-                    _errors.tryEmit(e.message ?: "Server failed to start: ${e.javaClass.simpleName}")
+        serverRunner = runner
+        setMode(Mode.SERVER, deviceName)
+        launchRunner {
+            val error = failureOf {
+                runner.start { busId ->
+                    if (serverRunner === runner) {
+                        sharedBusId = busId
+                        serverAdvertiser?.register(deviceName, vid, pid, busId)
+                    }
                 }
-                currentMode = Mode.IDLE
-                _state.value = Mode.IDLE
-                sharedDeviceName = ""
-                serverRunner?.stop()
-                serverRunner = null
-                if (wakeLock?.isHeld == true) wakeLock?.release()
+            }
+            if (serverRunner !== runner) return@launchRunner
+            if (error == null) {
+                // Nobody asked it to stop, so the device has gone.
+                onDeviceDisconnected()
+            } else {
+                Log.e(TAG, "Server failed", error)
+                _errors.tryEmit(error.message ?: "Sharing failed: ${error.javaClass.simpleName}")
+                stop()
             }
         }
     }
 
     /**
-     * Start importing a USB device from a remote server.
+     * Start importing a USB device from a remote server. Only possible on
+     * rooted devices, see [clientSupport].
      *
      * Errors are emitted via [errors] so the UI can show meaningful feedback.
      */
     fun startClient(serverHost: String, serverPort: Int, busId: String) {
+        if (!clientSupport.canConnect) {
+            _errors.tryEmit(clientSupport.message)
+            return
+        }
         if (serverHost.isBlank() || serverPort !in 1..65535) {
             _errors.tryEmit("Invalid server address: $serverHost:$serverPort")
             return
         }
         startServiceCompat()
+        stopRunners()
+        acquireSessionWakeLock()
 
-        currentMode = Mode.CLIENT
-        _state.value = Mode.CLIENT
-        sharedDeviceName = "$serverHost:$serverPort"
-        if (wakeLock?.isHeld == false) {
-            wakeLock?.acquire(SESSION_WAKE_LOCK_TIMEOUT_MS)
-        }
-
-        clientRunner = UsbIpClient(
+        val label = "$busId from $serverHost"
+        val runner = UsbIpClient(
+            apkPath = applicationInfo.sourceDir,
             serverHost = serverHost,
             serverPort = serverPort,
             busId = busId,
-            wakeLockManager = this
         )
-
-        // Probe /api/status in the background and remember the endpoint
-        // for next-launch discovery. Best-effort; failures are silent.
-        val hostForRemember = serverHost
-        val portForRemember = serverPort
-        serviceScope.launch {
-            val probe = com.anyplug.discovery.RestProbe.probe(hostForRemember, 3241)
-            if (probe != null) {
-                serverDiscovery?.saveLastKnown(probe)
-            } else {
-                serverDiscovery?.saveLastKnown(
-                    com.anyplug.discovery.ServerEndpoint(
-                        host = hostForRemember,
-                        apiPort = 3241,
-                        wirePort = portForRemember,
-                    )
-                )
-            }
-        }
-        serviceScope.launch {
-            try {
-                clientRunner?.start()
-            } catch (e: Exception) {
-                if (e is java.net.SocketException && currentMode == Mode.IDLE) {
-                    android.util.Log.i("AnyPlugService", "Client interrupted by stop()")
-                } else {
-                    _errors.tryEmit(e.message ?: "Client failed to connect")
+        clientRunner = runner
+        setMode(Mode.CONNECTING, label)
+        launchRunner {
+            val error = failureOf {
+                runner.run {
+                    if (clientRunner === runner) {
+                        setMode(Mode.CLIENT, label)
+                        acquireTransferWakeLock()
+                        rememberServer(serverHost, serverPort)
+                    }
                 }
-                currentMode = Mode.IDLE
-                _state.value = Mode.IDLE
-                sharedDeviceName = ""
-                clientRunner?.stop()
-                clientRunner = null
-                if (wakeLock?.isHeld == true) wakeLock?.release()
             }
+            if (clientRunner !== runner) return@launchRunner
+            Log.w(TAG, "Client ended", error)
+            _errors.tryEmit(error?.message ?: "The remote USB device was disconnected.")
+            stop()
         }
+    }
+
+    /** Remember a server that worked, so the next launch can offer it at once. */
+    private fun rememberServer(host: String, wirePort: Int) {
+        serviceScope.launch {
+            val endpoint = RestProbe.probe(host, API_PORT)
+                ?: ServerEndpoint(host = host, apiPort = API_PORT, wirePort = wirePort)
+            serverDiscovery?.saveLastKnown(endpoint)
+        }
+    }
+
+    /** Run [block] once the previous runner has released the device and the port. */
+    private fun launchRunner(block: suspend CoroutineScope.() -> Unit) {
+        val previous = runnerJob
+        runnerJob = serviceScope.launch {
+            previous?.join()
+            block()
+        }
+    }
+
+    private inline fun failureOf(block: () -> Unit): Exception? = try {
+        block()
+        null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        e
     }
 
     private fun startServiceCompat() {
@@ -376,46 +443,64 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
      * auto-re-share when the same device is plugged back in.
      */
     fun onDeviceDisconnected() {
-        android.util.Log.i("AnyPlugService", "Device '$sharedDeviceName' disconnected — awaiting reconnect")
-        serverAdvertiser?.unregister()
-        serverRunner?.stop()
-        serverRunner = null
-        currentMode = Mode.AWAITING_DEVICE
-        _state.value = Mode.AWAITING_DEVICE
-        if (wakeLock?.isHeld == true) wakeLock?.release()
+        if (currentMode != Mode.SERVER) return
+        Log.i(TAG, "Device '$sharedDeviceName' disconnected — awaiting reconnect")
+        stopRunners()
+        setMode(Mode.AWAITING_DEVICE, sharedDeviceName)
+        releaseSessionWakeLock()
     }
 
     /**
      * Stop all USB/IP activity.
      */
     fun stop() {
-        // Mark as IDLE FIRST so the server's accept() failure is
-        // recognized as a deliberate stop rather than a server crash.
-        currentMode = Mode.IDLE
-        _state.value = Mode.IDLE
-        sharedDeviceName = ""
-        serverAdvertiser?.unregister()
-        serverRunner?.stop()
-        clientRunner?.stop()
-        if (wakeLock?.isHeld == true) wakeLock?.release()
-        if (transferWakeLock?.isHeld == true) transferWakeLock?.release()
+        stopRunners()
+        setMode(Mode.IDLE, "")
+        releaseSessionWakeLock()
+        releaseTransferWakeLock()
+        leaveForeground()
         stopSelf()
     }
 
-    /**
-     * Acquire a reference-counted wake lock for an individual URB transfer.
-     *
-     * Reference-counted — pair each acquire with a release.
-     */
-    override fun acquireTransferWakeLock() {
-        transferWakeLock?.acquire()
+    /** Ask the current server or client to finish. Its job cleans up in the background. */
+    private fun stopRunners() {
+        val server = serverRunner
+        val client = clientRunner
+        serverRunner = null
+        clientRunner = null
+        sharedBusId = null
+        serverAdvertiser?.unregister()
+        server?.stop()
+        client?.stop()
     }
 
-    /**
-     * Release the transfer wake lock after a URB operation completes.
-     */
+    private fun setMode(mode: Mode, deviceName: String) {
+        sharedDeviceName = deviceName
+        currentMode = mode
+        _state.value = mode
+    }
+
+    private fun leaveForeground() {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun acquireSessionWakeLock() {
+        if (wakeLock?.isHeld == false) wakeLock?.acquire(SESSION_WAKE_LOCK_TIMEOUT_MS)
+    }
+
+    private fun releaseSessionWakeLock() {
+        if (wakeLock?.isHeld == true) wakeLock?.release()
+    }
+
+    /** Keep the CPU and Wi-Fi awake while a client is connected. */
+    override fun acquireTransferWakeLock() {
+        transferWakeLock?.acquire()
+        wifiLocks.forEach { it.acquire() }
+    }
+
     override fun releaseTransferWakeLock() {
-        transferWakeLock?.release()
+        if (transferWakeLock?.isHeld == true) transferWakeLock?.release()
+        wifiLocks.filter { it.isHeld }.forEach { it.release() }
     }
 
     /**
@@ -425,4 +510,13 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
     fun isTransferWakeLockHeld(): Boolean {
         return transferWakeLock?.isHeld == true
     }
+}
+
+/** Status line for [mode]. Only claims a connection once the kernel has the device. */
+fun modeText(mode: AnyPlugService.Mode, deviceName: String): String = when (mode) {
+    AnyPlugService.Mode.SERVER -> "Server — sharing $deviceName"
+    AnyPlugService.Mode.CONNECTING -> "Client — connecting to $deviceName"
+    AnyPlugService.Mode.CLIENT -> "Client — using $deviceName"
+    AnyPlugService.Mode.AWAITING_DEVICE -> "Awaiting $deviceName..."
+    AnyPlugService.Mode.IDLE -> ""
 }

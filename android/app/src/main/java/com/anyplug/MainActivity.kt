@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
@@ -27,14 +26,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import com.anyplug.bridge.RustBridge
-import com.anyplug.findDevice
+import com.anyplug.client.ClientSupport
 import com.anyplug.model.DiscoveredServer
 import com.anyplug.model.LocalUsbDevice
-import com.anyplug.parseHostPort
 import com.anyplug.theme.AnyPlugTheme
 import com.anyplug.ui.MainScreen
-import com.anyplug.usbManager
 
 /**
  * Phone / tablet launcher activity for AnyPlug.
@@ -64,28 +60,18 @@ class MainActivity : ComponentActivity() {
     // mDNS-discovered servers — pushed from the service's flow
     private val discoveredServersState = mutableStateOf(emptyList<DiscoveredServer>())
 
+    // Whether this device can use remote USB devices. Assume not until known.
+    private val clientSupport = mutableStateOf(ClientSupport.SHARE_ONLY)
+
     // Triggers recomposition when the service binds/unbinds
     private val serviceConnected = mutableStateOf(false)
 
-    // Manifest only covers ATTACHED; this catches DETACHED at runtime
+    // Manifest only covers ATTACHED; this catches DETACHED at runtime.
+    // The service has its own receiver to stop sharing an unplugged device.
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
                 localDevices.value = usbManager.attachedDevices()
-                val detachedDevice: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                }
-                if (detachedDevice != null && serviceMode.value == AnyPlugService.Mode.SERVER) {
-                    val sharedName = service?.getSharedDeviceName() ?: ""
-                    val detachedName = detachedDevice.productName ?: detachedDevice.deviceName
-                    if (sharedName == detachedName) {
-                        Log.i(TAG, "Shared device '$sharedName' detached — stopping server")
-                        service?.onDeviceDisconnected()
-                    }
-                }
             }
         }
     }
@@ -96,6 +82,7 @@ class MainActivity : ComponentActivity() {
             if (localBinder != null) {
                 service = localBinder.getService()
                 serviceConnected.value = true
+                clientSupport.value = localBinder.getService().clientSupport
                 service?.startDiscovery()
             }
         }
@@ -125,10 +112,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         enableEdgeToEdge()
-        RustBridge.init()
 
-        val intent = Intent(this, AnyPlugService::class.java)
-        bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        val serviceIntent = Intent(this, AnyPlugService::class.java)
+        bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
 
         registerReceiverSafely(detachReceiver, UsbManager.ACTION_USB_DEVICE_DETACHED)
         permissionHandler = UsbPermissionHandler(this)
@@ -185,13 +171,7 @@ class MainActivity : ComponentActivity() {
         if (intent.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
         if (serviceMode.value != AnyPlugService.Mode.AWAITING_DEVICE) return
 
-        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-        } ?: return
-
+        val device = intent.usbDeviceExtra() ?: return
         val svc = service ?: return
         val name = device.productName ?: device.deviceName
         Log.i(TAG, "Reconnect: auto-restarting server for $name (${device.vendorId.toString(16)}:${device.productId.toString(16)})")
@@ -246,12 +226,7 @@ class MainActivity : ComponentActivity() {
         val sharedName by sharedDeviceNameState
 
         val isRunning = mode != AnyPlugService.Mode.IDLE && mode != AnyPlugService.Mode.AWAITING_DEVICE
-        val modeText = when (mode) {
-            AnyPlugService.Mode.SERVER -> "Server — sharing $sharedName"
-            AnyPlugService.Mode.CLIENT -> "Client — connected"
-            AnyPlugService.Mode.AWAITING_DEVICE -> "Awaiting $sharedName..."
-            AnyPlugService.Mode.IDLE -> ""
-        }
+        val statusText = modeText(mode, sharedName)
 
         // Collect service-level errors and surface them to the user
         LaunchedEffect(service) {
@@ -301,8 +276,9 @@ class MainActivity : ComponentActivity() {
             discoveredServers = discoveredServers,
             localDevices = devices,
             isServiceRunning = isRunning,
-            serviceModeText = modeText,
+            serviceModeText = statusText,
             sharedDeviceName = sharedName,
+            clientSupport = clientSupport.value,
         )
     }
 }

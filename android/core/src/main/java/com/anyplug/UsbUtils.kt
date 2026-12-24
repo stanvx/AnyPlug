@@ -2,6 +2,7 @@ package com.anyplug
 
 import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -28,6 +29,15 @@ fun UsbManager.attachedDevices(): List<LocalUsbDevice> =
             pid = device.productId,
             deviceClass = device.deviceClass,
         )
+    }
+
+/** The device a USB broadcast is about. */
+fun Intent.usbDeviceExtra(): UsbDevice? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+    } else {
+        @Suppress("DEPRECATION")
+        getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
     }
 
 /**

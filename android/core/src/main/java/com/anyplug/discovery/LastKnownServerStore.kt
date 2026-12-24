@@ -8,6 +8,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
+// One delegate per process: DataStore throws if a second one opens the same file.
+private val Context.dataStore by preferencesDataStore(name = "discovery_prefs")
+
 /**
  * Persisted "last server the user successfully connected to".
  *
@@ -20,8 +23,6 @@ import kotlinx.coroutines.flow.map
  * us Flow-based observation for free.
  */
 internal class LastKnownServerStore(private val appContext: Context) {
-    private val Context.dataStore by preferencesDataStore(name = STORE_NAME)
-
     suspend fun load(): ServerEndpoint? {
         val prefs = appContext.dataStore.data.first()
         return decode(prefs)
@@ -56,7 +57,6 @@ internal class LastKnownServerStore(private val appContext: Context) {
     }
 
     private companion object {
-        const val STORE_NAME = "discovery_prefs"
         val KEY_HOST = stringPreferencesKey("last_known_host")
         val KEY_API_PORT = stringPreferencesKey("last_known_api_port")
         val KEY_WIRE_PORT = stringPreferencesKey("last_known_wire_port")

@@ -14,7 +14,7 @@ AnyPlug does **not** collect, store, or transmit any personal data, usage analyt
 
 - **Local Network Only**: AnyPlug discovers USB/IP servers and transfers USB data exclusively over your local area network using the USB/IP protocol (TCP port 3240 by default).
 - **No External Servers**: The App does not connect to any external servers, cloud services, or third-party endpoints.
-- **Encryption**: When enabled, encryption (AES-256-GCM) is applied to local network traffic only and does not involve any external key servers.
+- **No Encryption**: USB/IP traffic is not encrypted. Share devices only on networks you trust, or through a VPN.
 
 ## USB Device Data
 
