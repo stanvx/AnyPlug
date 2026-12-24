@@ -4,6 +4,7 @@
 //! with Unix domain socket control.
 
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
 #[cfg(unix)]
 use std::path::PathBuf;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -12,7 +13,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use usbip_client::daemon::{termination_signal, DaemonCommand, DaemonConfig, DaemonManager};
 use usbip_client::{Client, ClientConfig, Security};
 use usbip_core::address::ServerAddr;
-use usbip_core::error::{ErrorKind, UsbIpResult};
+use usbip_core::error::{ErrorKind, UsbIpError, UsbIpResult};
 use usbip_core::keyring::Role;
 use usbip_core::pairing_code::PairingCode;
 use usbip_core::tailscale::TailscaleServer;
@@ -55,6 +56,7 @@ enum Commands {
         server: ServerAddr,
         /// Code shown by `usbip-server pair` on the server; asked for if left
         /// out
+        #[arg(value_parser = parse_code)]
         code: Option<PairingCode>,
         /// Name of this computer in the list of the server
         #[arg(long)]
@@ -137,6 +139,29 @@ enum DaemonCtlAction {
     Shutdown,
 }
 
+/// Without the ID and category that errors have in logs.
+fn parse_code(text: &str) -> Result<PairingCode, String> {
+    text.parse().map_err(|e: UsbIpError| e.kind().to_string())
+}
+
+/// Linux lets only root attach devices, and root has its own keys. Find that
+/// out before a pairing code is used up.
+#[cfg(target_os = "linux")]
+fn stop_without_sudo(command: &Commands) {
+    use usbip_core::state::uses_own_keys;
+    const ATTACH: &str = "/sys/devices/platform/vhci_hcd.0/attach";
+    let needs_root = matches!(command, Commands::Pair { .. } | Commands::Connect { .. });
+    if needs_root
+        && uses_own_keys()
+        && std::fs::OpenOptions::new().write(true).open(ATTACH).is_err()
+    {
+        eprintln!("Error: using USB devices needs root on Linux, and root has its own pairings:");
+        let arguments: Vec<_> = std::env::args().skip(1).collect();
+        eprintln!("  sudo usbip-client {}", arguments.join(" "));
+        std::process::exit(1);
+    }
+}
+
 /// Keeps the code out of the process list and the shell history.
 fn ask_code() -> UsbIpResult<PairingCode> {
     eprint!("Pairing code: ");
@@ -160,11 +185,13 @@ async fn main() {
 
 async fn run() -> UsbIpResult<()> {
     tracing_subscriber::registry()
-        .with(fmt::layer())
+        .with(fmt::layer().with_ansi(std::io::stdout().is_terminal()))
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    stop_without_sudo(&cli.command);
 
     match cli.command {
         Commands::Discover { tailscale: true, port } => {
@@ -196,13 +223,17 @@ async fn run() -> UsbIpResult<()> {
             let client = Client::new(ClientConfig::default())?;
             let paired = client.pair(server.clone(), &code, &name).await?;
             println!("Paired with {} ({}).", paired.name, paired.key.fingerprint());
-            println!("Its devices: usbip-client list {server}");
+            let sudo = if cfg!(target_os = "linux") { "sudo " } else { "" };
+            println!("Its devices: {sudo}usbip-client list {server}");
         },
 
         Commands::Servers => {
             let servers = Client::new(ClientConfig::default())?.keyring()?.peers(Role::Server)?;
             if servers.is_empty() {
                 println!("Not paired with any server.");
+                if usbip_core::state::root_has_other_keys() {
+                    println!("root has its own list: sudo usbip-client servers");
+                }
             }
             for server in servers {
                 let addresses = server.addresses.join(", ");
@@ -239,6 +270,8 @@ async fn run() -> UsbIpResult<()> {
                         dev.path_str(),
                     );
                 }
+                let sudo = if cfg!(target_os = "linux") { "sudo " } else { "" };
+                println!("Use one: {sudo}usbip-client connect {server} BUS-ID");
             }
         },
 
@@ -291,7 +324,8 @@ async fn run() -> UsbIpResult<()> {
 
             if !socket_path.exists() {
                 eprintln!(
-                    "Error: daemon socket not found at {}. Is the daemon running?",
+                    "Error: the client service is not running (there is no {}). \
+                     Start it with: sudo systemctl start usbip-client",
                     socket_path.display()
                 );
                 std::process::exit(1);

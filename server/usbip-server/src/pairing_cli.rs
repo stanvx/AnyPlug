@@ -10,6 +10,8 @@ use tokio::time::{sleep, Instant};
 use usbip_core::error::{ErrorKind, UsbIpResult};
 use usbip_core::keyring::{Keyring, Peer, Role};
 
+use crate::discovery::get_local_ip;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Show a pairing code and wait until a client has used it. The code stops
@@ -21,8 +23,14 @@ pub async fn pair(keyring: &Keyring, lifetime: Duration) -> UsbIpResult<()> {
     let minutes = lifetime.as_secs().div_ceil(60);
     println!("Pairing code: {code}");
     println!();
-    println!("Enter it on the other computer within {minutes} min, for example:");
-    println!("  usbip-client pair {} {code}", gethostname::gethostname().to_string_lossy());
+    let server = match get_local_ip() {
+        Some(address) => address.to_string(),
+        None => gethostname::gethostname().to_string_lossy().into_owned(),
+    };
+    println!("Enter it on the other computer within {minutes} min:");
+    println!("  Linux:    sudo usbip-client pair {server} {code}");
+    println!("  Windows:  anyplug pair-with {server} {code}, or \"Pair\" in the window");
+    println!("  Android:  \"Pair\" in the app");
     if !keyring.state().server_is_running() {
         println!();
         println!("Warning: no running server uses {}.", keyring.state().path().display());

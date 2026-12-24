@@ -120,7 +120,7 @@ impl Drop for MdnsAdvertiser {
 }
 
 /// Get the first non-loopback IPv4 address.
-fn get_local_ip() -> Option<IpAddr> {
+pub(crate) fn get_local_ip() -> Option<IpAddr> {
     use std::net::UdpSocket;
 
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;

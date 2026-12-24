@@ -14,7 +14,7 @@ use rusb::constants::{
 use rusb::{ConfigDescriptor, Context, Device, DeviceHandle, Speed, TransferType, UsbContext};
 use tracing::{debug, info, warn};
 
-use usbip_core::error::{usb_error_to_urb_status, UsbIpError, UsbIpResult};
+use usbip_core::error::{usb_error_to_urb_status, ErrorKind, UsbIpError, UsbIpResult};
 use usbip_core::protocol::{ExportedDevice, UsbIpDeviceEntry, UsbIpInterface, U16BE, U32BE};
 use usbip_core::urb::{
     CmdSubmit, IsoPacket, ECONNRESET, EINVAL, ENODEV, ENOENT, EOVERFLOW, EPIPE, EPROTO, EREMOTEIO,
@@ -42,8 +42,19 @@ pub struct LibusbBackend {
 
 impl LibusbBackend {
     pub fn new() -> UsbIpResult<Self> {
-        let context = Context::new().map_err(map_usb_err)?;
+        let context = Context::new().map_err(|e| {
+            warn!("libusb does not start: {e}");
+            UsbIpError::from(ErrorKind::NotSupported(
+                "cannot access the USB ports of this computer. A virtual machine or container needs \
+                 them passed through, such as /dev/bus/usb"
+                    .into(),
+            ))
+        })?;
         let events = Arc::new(EventLoop::spawn(context.clone())?);
+        #[cfg(target_os = "linux")]
+        if !crate::usb_backend::is_root() {
+            warn!("not running as root: devices are listed, but most cannot be shared");
+        }
         #[cfg(target_os = "macos")]
         if !crate::usb_backend::is_root() {
             warn!(

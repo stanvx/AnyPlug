@@ -1,5 +1,6 @@
 //! USB/IP Server — CLI entry point.
 
+use std::io::IsTerminal;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -8,7 +9,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use usbip_core::address::listen;
 use usbip_core::error::UsbIpResult;
 use usbip_core::keyring::{Keyring, Role};
-use usbip_core::tailscale;
+use usbip_core::{state, tailscale};
 use usbip_server::api_access::{self, ApiOptions};
 use usbip_server::usb_backend::{make_test_entry, FakeBackend};
 use usbip_server::{metrics, pairing_cli, BandwidthLimit, Server, ServerConfig};
@@ -270,8 +271,22 @@ fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>
     })
 }
 
+/// A service runs as root, and pairing with the keys of another user has no
+/// effect on it.
+fn stop_without_sudo() {
+    let own_server_runs =
+        || Ok::<_, usbip_core::UsbIpError>(state::StateDir::open(None)?.server_is_running());
+    if state::root_has_other_keys() && !own_server_runs().unwrap_or(false) {
+        eprintln!("Error: the server of this computer runs as root, so this needs root too:");
+        let arguments: Vec<_> = std::env::args().skip(1).collect();
+        eprintln!("  sudo usbip-server {}", arguments.join(" "));
+        std::process::exit(1);
+    }
+}
+
 /// The commands that change who may connect.
 async fn manage(command: &Commands) -> UsbIpResult<()> {
+    stop_without_sudo();
     let keyring = Keyring::open(None)?;
     match command {
         Commands::Pair { minutes } => {
@@ -291,6 +306,13 @@ async fn manage(command: &Commands) -> UsbIpResult<()> {
     }
 }
 
+/// Name of a device according to Linux. Other systems tell it only for an open
+/// device.
+fn product_name(sysfs_path: &str) -> String {
+    let read = |file| std::fs::read_to_string(format!("{sysfs_path}/{file}")).unwrap_or_default();
+    format!("{} {}", read("manufacturer").trim(), read("product").trim()).trim().to_string()
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -302,7 +324,7 @@ async fn main() {
 
 async fn run() -> UsbIpResult<()> {
     tracing_subscriber::registry()
-        .with(fmt::layer())
+        .with(fmt::layer().with_ansi(std::io::stdout().is_terminal()))
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
@@ -368,15 +390,18 @@ async fn run() -> UsbIpResult<()> {
     match cli.command {
         Some(_) => {
             let devices = server.exportable_devices().await;
-            println!("Exportable USB devices:");
+            if devices.is_empty() {
+                println!("No USB devices found.");
+            } else {
+                println!("  {:<10}  {:<9}  NAME", "BUS ID", "VID:PID");
+            }
             for dev in devices {
                 println!(
-                    "  {:04x}:{:04x}  {}  {}  speed={}",
+                    "  {:<10}  {:04x}:{:04x}  {}",
+                    dev.busid_str(),
                     dev.vid(),
                     dev.pid(),
-                    dev.busid_str(),
-                    dev.path_str(),
-                    dev.speed_val(),
+                    product_name(dev.path_str())
                 );
             }
         },
