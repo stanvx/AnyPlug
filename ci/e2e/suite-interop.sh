@@ -2,28 +2,7 @@
 # (tools/usb/usbip): its client against our server, our client against its
 # daemon. The control tests use the reference on both sides; if they fail, the
 # VM is at fault and not AnyPlug.
-# shellcheck shell=sh disable=SC2034 # SERVER is read by lib.sh
-
-stock_server_start() { # VID:PID
-    usbip bind -b "$(original_busid "$1")" >> "${T}/usbipd.log" 2>&1 || fail "usbip bind failed"
-    usbipd -4 --tcp-port "${PORT}" >> "${T}/usbipd.log" 2>&1 &
-    SERVER=$!
-    wait_until 10 listening || fail "usbipd is not listening"
-}
-
-stock_attach() { # VID:PID
-    _busid=$(original_busid "$1")
-    timeout 20 usbip --tcp-port "${PORT}" attach -r "${ADDR}" -b "${_busid}" >> "${T}/usbip.log" 2>&1 ||
-        fail "usbip attach: $(tail -n 2 "${T}/usbip.log")"
-    wait_until 15 has_device vhci_hcd "$1" || fail "the device attached by usbip did not enumerate on vhci_hcd"
-}
-
-stock_detach() { # VID:PID
-    usbip port >> "${T}/usbip.log" 2>&1
-    _port=$(awk '$3 != "004" && ($1 == "hs" || $1 == "ss") { print $2 + 0; exit }' /sys/devices/platform/vhci_hcd.0/status)
-    usbip detach -p "${_port}" >> "${T}/usbip.log" 2>&1 || fail "usbip detach -p ${_port} failed"
-    wait_until 10 not has_device vhci_hcd "$1" || fail "still attached after usbip detach"
-}
+# shellcheck shell=sh
 
 # ---- Control: reference on both sides ----------------------------------------
 

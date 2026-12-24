@@ -112,12 +112,7 @@ test_gadget_unplugged_while_attached() {
 # difference to "anyplug" is what AnyPlug costs.
 test_hid_latency() {
     gadget_hid
-    _raw=
-    for _n in /sys/class/hidraw/*; do
-        case "$(readlink -f "${_n}")" in */dummy_hcd.*) _raw="/dev/$(basename "${_n}")" ;; esac
-    done
-    [ -n "${_raw}" ] || fail "no hidraw node on the original device"
-    record_latency direct "${_raw}" 300
+    record_latency direct "$(original_hidraw)" 300
     server_start
     client_attach "${HID_ID}"
     _raw=$(need_node hidraw "${HID_ID}") || fail "no imported hidraw node"

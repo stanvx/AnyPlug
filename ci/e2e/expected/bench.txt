@@ -1,0 +1,6 @@
+# Latency measurements, not run in CI. Four rounds, so that drift of the host
+# hits every path alike.
+round_1
+round_2
+round_3
+round_4

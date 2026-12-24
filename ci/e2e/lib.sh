@@ -204,6 +204,29 @@ client_detach() { # VID:PID  SIGTERM must detach and exit
     wait_until 5 vhci_idle || fail "a vhci port is still in use after SIGTERM"
 }
 
+# ---- Reference server and client (tools/usb/usbip) ---------------------------
+
+stock_server_start() { # VID:PID
+    usbip bind -b "$(original_busid "$1")" >> "${T}/usbipd.log" 2>&1 || fail "usbip bind failed"
+    usbipd -4 --tcp-port "${PORT}" >> "${T}/usbipd.log" 2>&1 &
+    SERVER=$!
+    wait_until 10 listening || fail "usbipd is not listening"
+}
+
+stock_attach() { # VID:PID
+    _busid=$(original_busid "$1")
+    timeout 20 usbip --tcp-port "${PORT}" attach -r "${ADDR}" -b "${_busid}" >> "${T}/usbip.log" 2>&1 ||
+        fail "usbip attach: $(tail -n 2 "${T}/usbip.log")"
+    wait_until 15 has_device vhci_hcd "$1" || fail "the device attached by usbip did not enumerate on vhci_hcd"
+}
+
+stock_detach() { # VID:PID
+    usbip port >> "${T}/usbip.log" 2>&1
+    _port=$(awk '$3 != "004" && ($1 == "hs" || $1 == "ss") { print $2 + 0; exit }' /sys/devices/platform/vhci_hcd.0/status)
+    usbip detach -p "${_port}" >> "${T}/usbip.log" 2>&1 || fail "usbip detach -p ${_port} failed"
+    wait_until 10 not has_device vhci_hcd "$1" || fail "still attached after usbip detach"
+}
+
 # ---- Proof that data flows through the imported device ----------------------
 
 check_hid_in() { # COUNT
@@ -268,6 +291,13 @@ check_acm() { # BYTES in each direction
     grep -q 'all match' "${T}/tty-out.log" || fail "serial host to gadget: $(tail -n 1 "${T}/tty-out.log")"
     usbprobe tty /dev/ttyGS0 "${_tty}" "$1" 2>&1 | tee "${T}/tty-in.log"
     grep -q 'all match' "${T}/tty-in.log" || fail "serial gadget to host: $(tail -n 1 "${T}/tty-in.log")"
+}
+
+original_hidraw() { # the device node of the gadget without USB/IP
+    for _n in /sys/class/hidraw/*; do
+        case "$(readlink -f "${_n}")" in */dummy_hcd.*) echo "/dev/$(basename "${_n}")" && return 0 ;; esac
+    done
+    fail "no hidraw node on the original device"
 }
 
 record_latency() { # LABEL HIDRAW COUNT

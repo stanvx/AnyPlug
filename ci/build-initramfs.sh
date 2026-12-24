@@ -5,6 +5,10 @@
 # Usage:
 #   ./ci/build-initramfs.sh SERVER_BINARY CLIENT_BINARY
 #
+# Environment:
+#   BENCH_SERVERS  directory with more server builds, named usbip-server-LABEL;
+#                  the bench suite compares them in one boot
+#
 # Output: ci/kernel/out/initramfs.cpio.gz
 #
 # Needs: a statically linked busybox (Ubuntu: busybox-static), gcc with a
@@ -60,6 +64,7 @@ done
 "${CC:-gcc}" -static -O2 -Wall -Wextra -Werror -o "${ROOT}/bin/usbprobe" "${SCRIPT_DIR}/e2e/usbprobe.c"
 install -m 755 "${SERVER_BIN}" "${ROOT}/bin/usbip-server"
 install -m 755 "${CLIENT_BIN}" "${ROOT}/bin/usbip-client"
+[[ -z "${BENCH_SERVERS:-}" ]] || install -m 755 "${BENCH_SERVERS}"/usbip-server-* "${ROOT}/bin/"
 install -m 755 "${OUT_DIR}/usbip" "${OUT_DIR}/usbipd" "${ROOT}/bin/"
 
 # Shared libraries of dynamically linked programs, at the paths ldd reports.
