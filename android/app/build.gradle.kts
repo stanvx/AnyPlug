@@ -46,10 +46,11 @@ android {
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.5" }
+    lint { textReport = true }
 }
 
 dependencies {
-    // Shared core (service, bridge, client/server, models)
+    // Shared core (service, client/server, models)
     implementation(project(":core"))
 
     // Compose BOM

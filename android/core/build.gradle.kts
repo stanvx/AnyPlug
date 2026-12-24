@@ -1,19 +1,16 @@
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
-    id("org.mozilla.rust-android-gradle.rust-android")
 }
 
 android {
     namespace = "com.anyplug.core"
     compileSdk = 34
-    ndkVersion = "27.0.12077973"
 
     defaultConfig {
-        minSdk = 21
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
-        }
+        // UsbRequest.queue(ByteBuffer) and requestWait(timeout) arrived in 26.
+        minSdk = 26
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     compileOptions {
@@ -24,13 +21,11 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
-}
 
-cargo {
-    module = "../rust/usbip-android"
-    libname = "usbip_android"
-    targets = listOf("arm64", "x86_64")
-    profile = "release"
+    lint {
+        // Put the findings in the build log, not only in a report file.
+        textReport = true
+    }
 }
 
 dependencies {
