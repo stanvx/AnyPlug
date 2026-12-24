@@ -93,7 +93,7 @@ test_server_killed_while_attached() {
 # The default address accepts IPv6 as well as IPv4 clients.
 test_import_over_ipv6() {
     gadget_hid
-    usbip-server --port "${PORT}" --no-confirm >> "${T}/server.log" 2>&1 &
+    usbip-server --port "${PORT}" --allow-unpaired >> "${T}/server.log" 2>&1 &
     SERVER=$!
     wait_until 10 grep -q ":$(printf %04X "${PORT}") 0*:0000 0A" /proc/net/tcp6 || fail "not listening on IPv6"
     server_lists "${HID_ID}" "$(original_busid "${HID_ID}")" || fail "not reachable over IPv4: $(cat "${T}/list.log")"
@@ -122,6 +122,54 @@ test_gadget_unplugged_while_attached() {
     check_hid_in 10
 }
 
+# Without options the server only serves paired clients, and their traffic is
+# encrypted: vhci_hcd gets one end of a socket pair instead of the connection.
+test_paired_import() {
+    gadget_hid
+    SERVER_ACCESS="" server_start
+    usbip-client list "${ADDR}:${PORT}" > "${T}/list.log" 2>&1 && fail "an unpaired client gets the device list"
+    grep -q 'usbip-client pair' "${T}/list.log" || fail "an unpaired client is not told what to do"
+    pair
+    CLIENT_ACCESS=--encrypt client_attach "${HID_ID}"
+    grep -q 'paired=true encrypted=true' "${T}/server.log" || fail "the import is not encrypted"
+    check_hid_in 200
+    check_hid_out 100
+    check_hid_evdev
+    client_detach "${HID_ID}"
+    # The code was for one use.
+    usbip-client pair "${ADDR}:${PORT}" "${CODE}" >> "${T}/client.log" 2>&1 && fail "a pairing code works twice"
+    client_attach "${HID_ID}"
+    check_hid_in 10
+
+    # Revoking ends the session.
+    _name=$(usbip-server clients 2>/dev/null | awk 'NR == 2 { print $2 }')
+    usbip-server revoke "${_name}" || fail "cannot revoke ${_name}"
+    wait_until 10 not has_device vhci_hcd "${HID_ID}" || fail "the device outlives the pairing"
+    wait_until 20 gone "${CLIENT}" || fail "usbip-client keeps running after it was revoked"
+    usbip-client list "${ADDR}:${PORT}" && fail "a revoked client gets the device list"
+    server_alive "after revoking a client"
+}
+
+test_paired_mass_storage() {
+    gadget_storage
+    SERVER_ACCESS="" server_start
+    pair
+    client_attach "${STORAGE_ID}"
+    check_storage
+}
+
+# Authenticated, but the kernel gets the connection itself.
+test_paired_plaintext_import() {
+    gadget_hid
+    SERVER_ACCESS=--allow-plaintext server_start
+    pair
+    CLIENT_ACCESS=--plaintext client_attach "${HID_ID}"
+    grep -q 'paired=true encrypted=false' "${T}/server.log" || fail "the import is not a paired one without encryption"
+    check_hid_in 100
+    check_hid_out 50
+    client_detach "${HID_ID}"
+}
+
 # Reported, not gated. "direct" is the same gadget without USB/IP, so the
 # difference to "anyplug" is what AnyPlug costs.
 test_hid_latency() {
@@ -131,4 +179,9 @@ test_hid_latency() {
     client_attach "${HID_ID}"
     _raw=$(need_node hidraw "${HID_ID}") || fail "no imported hidraw node"
     record_latency anyplug "${_raw}" 300
+    client_detach "${HID_ID}"
+    pair
+    client_attach "${HID_ID}"
+    _raw=$(need_node hidraw "${HID_ID}") || fail "no imported hidraw node"
+    record_latency anyplug-encrypted "${_raw}" 300
 }

@@ -21,11 +21,14 @@ pub struct FakeKernel {
     ports: Mutex<Vec<Port>>,
 }
 
+/// Sequence number and data of a reply.
+type ReplyData = (u32, Vec<u8>);
+
 struct Port {
     stream: AttachStream,
     devid: u32,
     attached: Arc<AtomicBool>,
-    replies: Arc<Mutex<mpsc::Receiver<(u32, Vec<u8>)>>>,
+    replies: Arc<Mutex<mpsc::Receiver<ReplyData>>>,
 }
 
 impl FakeKernel {

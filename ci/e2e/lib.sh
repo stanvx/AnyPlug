@@ -7,6 +7,8 @@
 # shellcheck shell=sh
 
 export NO_COLOR=1 HOME=/tmp/home RUST_BACKTRACE=1
+# Keys and pairings, so that no test sees those of another one.
+export ANYPLUG_STATE_DIR="${T}/state"
 export RUST_LOG="${RUST_LOG:-info}"
 
 ADDR=127.0.0.1
@@ -166,8 +168,10 @@ gadget_remove() {
 
 listening() { grep -q ":$(printf %04X "${PORT}") 0*:0000 0A" /proc/net/tcp; }
 
+# Serves everybody, unless SERVER_ACCESS is set to something else.
 server_start() {
-    usbip-server --bind "${ADDR}" --port "${PORT}" --no-confirm >> "${T}/server.log" 2>&1 &
+    # shellcheck disable=SC2086 # may be empty or several options
+    usbip-server --bind "${ADDR}" --port "${PORT}" ${SERVER_ACCESS---allow-unpaired} >> "${T}/server.log" 2>&1 &
     SERVER=$!
     wait_until 10 listening || fail "usbip-server is not listening on ${ADDR}:${PORT}"
     gone "${SERVER}" && fail "usbip-server exited at startup"
@@ -181,8 +185,20 @@ server_lists() {
     grep -i "$1" "${T}/list.log" | grep -qw -- "$2"
 }
 
+pair() { # pair the client with the running server, both through the command line
+    usbip-server pair > "${T}/pair.log" 2>&1 &
+    _pair=$!
+    wait_until 10 grep -q '^Pairing code: ' "${T}/pair.log" || fail "usbip-server pair shows no code"
+    grep -q 'no running server' "${T}/pair.log" && fail "usbip-server pair does not notice the running server"
+    CODE=$(sed -n 's/^Pairing code: //p' "${T}/pair.log")
+    usbip-client pair "${ADDR}:${PORT}" "${CODE}" >> "${T}/client.log" 2>&1 || fail "pairing: $(tail -n 1 "${T}/client.log")"
+    wait_until 10 gone "${_pair}" || fail "usbip-server pair does not notice the client"
+    wait "${_pair}" || fail "usbip-server pair reports a failure: $(tail -n 1 "${T}/pair.log")"
+}
+
 client_connect() { # BUSID
-    usbip-client connect "${ADDR}:${PORT}" "$1" --no-reconnect >> "${T}/client.log" 2>&1 &
+    # shellcheck disable=SC2086 # may be empty or several options
+    usbip-client connect "${ADDR}:${PORT}" "$1" --no-reconnect ${CLIENT_ACCESS-} >> "${T}/client.log" 2>&1 &
     CLIENT=$!
 }
 

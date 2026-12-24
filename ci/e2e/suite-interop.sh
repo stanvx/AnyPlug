@@ -39,6 +39,21 @@ test_stock_client_our_server_hid() {
     check_hid_in 10
 }
 
+# Refused with a reply it understands, not with a hang or a broken connection.
+test_stock_client_is_refused_by_default() {
+    gadget_hid
+    SERVER_ACCESS="" server_start
+    timeout 20 usbip --tcp-port "${PORT}" list -r "${ADDR}" > "${T}/usbip.log" 2>&1
+    [ $? -ne 124 ] || fail "usbip list hangs"
+    grep -q "${HID_ID}" "${T}/usbip.log" && fail "usbip list shows the device"
+    timeout 20 usbip --tcp-port "${PORT}" attach -r "${ADDR}" -b "$(original_busid "${HID_ID}")" >> "${T}/usbip.log" 2>&1
+    _code=$?
+    cat "${T}/usbip.log"
+    [ "${_code}" -ne 0 ] && [ "${_code}" -ne 124 ] || fail "usbip attach: exit code ${_code}"
+    vhci_idle || fail "usbip attach got the device"
+    server_alive "after refusing usbip"
+}
+
 test_stock_client_our_server_storage() {
     gadget_storage
     server_start
