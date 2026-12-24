@@ -45,7 +45,7 @@ hat switch for the directional pad, two sticks and two analog triggers.
 | | |
 |---|---|
 | Linux | The generic HID driver gives it the axes and buttons of a wired Xbox controller, as in the [gamepad specification](https://docs.kernel.org/input/gamepad.html). SDL, which many games use, [maps such devices by itself](https://github.com/libsdl-org/SDL/blob/main/src/joystick/linux/SDL_sysjoystick.c) (`LINUX_JoystickGetGamepadMapping`). |
-| Windows | A DirectInput device. **Games that only support XInput do not see it**: XInput [does not recognize such devices](https://learn.microsoft.com/windows/win32/xinput/xinput-and-directinput). Most current games are among them. |
+| Windows | A DirectInput device. **Games that only support XInput do not see it**: XInput [does not recognize such devices](https://learn.microsoft.com/windows/win32/xinput/xinput-and-directinput). Many games are among them. |
 | Steam, both | Turn on Steam Input for [generic controllers](https://partner.steamgames.com/doc/features/steam_controller/getting_started_for_players) and assign the buttons once. Games then [get an Xbox controller](https://partner.steamgames.com/doc/features/steam_controller/steam_input_gamepad_emulation_bestpractices), so XInput games work as well. |
 
 On Windows this means: start games through Steam, also those from elsewhere
@@ -119,6 +119,6 @@ first unlocked, and that is left out of backups.
 - A USB product ID, see above.
 - Tests on real devices: input from Xbox, PlayStation and Switch controllers,
   the permission for the local network, going to the background and back.
-- The answer to Apple's question about encryption
-  (`ITSAppUsesNonExemptEncryption` in `project.yml`): the app uses standard
+- Your answer to Apple's question about encryption at the first upload
+  (`ITSAppUsesNonExemptEncryption`, deliberately not set in `project.yml`): the app uses standard
   algorithms, but its own implementation and not that of iOS.

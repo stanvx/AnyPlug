@@ -57,9 +57,6 @@ targets:
         GCSupportsControllerUserInteraction: true
         GCSupportedGameControllers:
           - ProfileName: ExtendedGamepad
-        # Only the encryption for the pairing and the sessions. Check with the
-        # export rules before a release.
-        ITSAppUsesNonExemptEncryption: false
   AnyPlugTests:
     type: bundle.unit-test
     platform: iOS
