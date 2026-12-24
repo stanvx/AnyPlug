@@ -90,6 +90,20 @@ test_server_killed_while_attached() {
     wait_until 5 vhci_idle || fail "a vhci port is still in use after the server died"
 }
 
+# The default address accepts IPv6 as well as IPv4 clients.
+test_import_over_ipv6() {
+    gadget_hid
+    usbip-server --port "${PORT}" --no-confirm >> "${T}/server.log" 2>&1 &
+    SERVER=$!
+    wait_until 10 grep -q ":$(printf %04X "${PORT}") 0*:0000 0A" /proc/net/tcp6 || fail "not listening on IPv6"
+    server_lists "${HID_ID}" "$(original_busid "${HID_ID}")" || fail "not reachable over IPv4: $(cat "${T}/list.log")"
+    ADDR="[::1]"
+    client_attach "${HID_ID}"
+    check_hid_in 10
+    check_hid_out 10
+    client_detach "${HID_ID}"
+}
+
 # Pulling the physical device must end the import and leave the server usable.
 test_gadget_unplugged_while_attached() {
     attach_hid
@@ -112,12 +126,7 @@ test_gadget_unplugged_while_attached() {
 # difference to "anyplug" is what AnyPlug costs.
 test_hid_latency() {
     gadget_hid
-    _raw=
-    for _n in /sys/class/hidraw/*; do
-        case "$(readlink -f "${_n}")" in */dummy_hcd.*) _raw="/dev/$(basename "${_n}")" ;; esac
-    done
-    [ -n "${_raw}" ] || fail "no hidraw node on the original device"
-    record_latency direct "${_raw}" 300
+    record_latency direct "$(original_hidraw)" 300
     server_start
     client_attach "${HID_ID}"
     _raw=$(need_node hidraw "${HID_ID}") || fail "no imported hidraw node"

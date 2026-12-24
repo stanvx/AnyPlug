@@ -300,7 +300,8 @@ extern "system" fn on_complete(transfer: *mut libusb_transfer) {
     {
         let mut state = shared.lock();
         state.active.remove(&id);
-        if state.active.is_empty() {
+        // Notifying costs a system call, so only do it when someone waits.
+        if state.closed && state.active.is_empty() {
             shared.drained.notify_all();
         }
     }

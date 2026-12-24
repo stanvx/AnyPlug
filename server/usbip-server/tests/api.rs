@@ -586,3 +586,40 @@ async fn ws_events_forwards_latency_frames() {
 }
 
 async fn ws_stream_send_close<S>(_ws: S) {}
+
+/// The host may carry the port, and the port may be left out.
+#[tokio::test]
+async fn connect_accepts_names_and_optional_ports() {
+    let importer = Arc::new(FakeImporter::new(make_test_entry("1-1", 0x046d, 0xc261)));
+    let app = test_app_with_browser_and_lister_and_importer(
+        Arc::new(FakeBrowser::new(Vec::new())),
+        Arc::new(FixedDevices(Vec::new())),
+        importer.clone(),
+    );
+    for body in [
+        serde_json::json!({"host": "localhost", "busid": "1-1"}),
+        serde_json::json!({"host": "[::1]:5000", "busid": "1-1"}),
+        serde_json::json!({"host": "::1", "port": 6000, "busid": "1-1"}),
+    ] {
+        assert_eq!(post_json(app.clone(), "/api/connect", &body).await.0, StatusCode::OK);
+    }
+    let bad = serde_json::json!({"host": "http://localhost", "busid": "1-1"});
+    assert_eq!(post_json(app, "/api/connect", &bad).await.0, StatusCode::BAD_REQUEST);
+    let called: Vec<_> = importer.calls().into_iter().map(|(h, p, _)| (h, p)).collect();
+    let expected = [("localhost", 3240), ("::1", 5000), ("::1", 6000)];
+    assert_eq!(called, expected.map(|(h, p)| (h.to_string(), p)));
+}
+
+/// Other web sites may use the API, but not read who is in the tailnet.
+#[tokio::test]
+async fn tailscale_scan_is_not_shared_with_other_origins() {
+    let app = test_app_with_browser(Arc::new(FakeBrowser::new(Vec::new())));
+    for (path, shared) in [("/api/scan", true), ("/api/scan/tailscale", false)] {
+        let request = axum::http::Request::post(path)
+            .header("origin", "http://other.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.headers().contains_key("access-control-allow-origin"), shared);
+    }
+}

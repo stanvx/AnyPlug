@@ -345,6 +345,28 @@ pub enum WireWriter<W> {
     Secure(Box<SecureWriter<W>>),
 }
 
+impl<W> WireWriter<W> {
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Secure(_))
+    }
+
+    /// The socket or other writer underneath.
+    pub fn get_ref(&self) -> &W {
+        match self {
+            Self::Plain(inner) => inner,
+            Self::Secure(writer) => &writer.inner,
+        }
+    }
+
+    /// Take the writer apart, for callers that write to the socket themselves.
+    pub fn into_parts(self) -> (WireEncoder, W) {
+        match self {
+            Self::Plain(inner) => (WireEncoder(None), inner),
+            Self::Secure(writer) => (WireEncoder(Some(writer.key)), writer.inner),
+        }
+    }
+}
+
 impl<W: AsyncWrite + Unpin> WireWriter<W> {
     pub async fn write_all(&mut self, data: &[u8]) -> UsbIpResult<()> {
         match self {
@@ -355,6 +377,26 @@ impl<W: AsyncWrite + Unpin> WireWriter<W> {
             },
             Self::Secure(inner) => inner.write_all(data).await,
         }
+    }
+}
+
+/// Turns outgoing messages into the bytes that go on the wire.
+///
+/// Everything it returns has to be sent, in the order it was produced.
+pub struct WireEncoder(Option<DirectionKey>);
+
+impl WireEncoder {
+    /// Append the wire form of `data` to `out`.
+    pub fn encode(&mut self, data: &[u8], out: &mut Vec<u8>) -> UsbIpResult<()> {
+        match &mut self.0 {
+            None => out.extend_from_slice(data),
+            Some(key) => {
+                for chunk in data.chunks(MAX_RECORD_PLAINTEXT) {
+                    key.seal(chunk, out)?;
+                }
+            },
+        }
+        Ok(())
     }
 }
 

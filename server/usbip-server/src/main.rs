@@ -3,7 +3,9 @@
 use clap::{Parser, Subcommand};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+use usbip_core::address::listen;
 use usbip_core::error::UsbIpResult;
+use usbip_core::tailscale;
 use usbip_server::usb_backend::{make_test_entry, FakeBackend};
 use usbip_server::{metrics, BandwidthLimit, Server, ServerConfig};
 
@@ -14,8 +16,9 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
-    /// Bind address (default: 0.0.0.0)
-    #[arg(short, long, default_value = "0.0.0.0")]
+    /// IP address or host name to listen on. The default `::` is every address,
+    /// IPv4 and IPv6; `0.0.0.0` is every IPv4 address
+    #[arg(short, long, default_value = "::")]
     pub bind: String,
 
     /// Bind to the IP address of the named network interface (e.g. `en0`).
@@ -25,6 +28,12 @@ pub struct Cli {
     /// cannot be resolved (e.g. interface is down).
     #[arg(long, value_name = "IFACE")]
     pub bind_iface: Option<String>,
+
+    /// Listen only on this machine's Tailscale address, so that nobody outside
+    /// the tailnet can connect. Fails if Tailscale is not connected. Applies
+    /// to all ports
+    #[arg(long, conflicts_with_all = ["bind", "bind_iface"])]
+    pub tailscale: bool,
 
     /// TCP port (default: 3240)
     #[arg(short, long, default_value_t = 3240)]
@@ -226,8 +235,12 @@ async fn main() -> UsbIpResult<()> {
     // Resolve --bind-iface (if set) to a single IP. The same address
     // drives both the USB/IP wire port and the REST API port, so the
     // operator only names the interface once.
-    let bind_address =
-        resolve_bind_address(&cli.bind, cli.bind_iface.as_deref(), &lookup_interface_ip)?;
+    let bind_address = if cli.tailscale {
+        // No fallback: listening elsewhere would expose the devices.
+        tailscale::own_address().await?.to_string()
+    } else {
+        resolve_bind_address(&cli.bind, cli.bind_iface.as_deref(), &lookup_interface_ip)?
+    };
 
     let config = ServerConfig {
         bind_address,
@@ -259,10 +272,9 @@ async fn main() -> UsbIpResult<()> {
 
     // Start the Prometheus metrics server if a port was specified
     if let Some(metrics_port) = cli.metrics_port {
-        let metrics_addr = format!("{}:{}", config.bind_address, metrics_port);
         let metrics_router = metrics::build_metrics_router();
-        let metrics_listener = tokio::net::TcpListener::bind(&metrics_addr).await?;
-        tracing::info!("Prometheus metrics listening on {}", metrics_addr);
+        let metrics_listener = listen(&config.bind_address, metrics_port).await?;
+        tracing::info!("Prometheus metrics listening on {}", metrics_listener.local_addr()?);
         tokio::spawn(async move {
             axum::serve(metrics_listener, metrics_router).await.unwrap_or_else(|e| {
                 tracing::error!("Metrics server error: {}", e);
@@ -318,7 +330,7 @@ mod tests {
         let cli = Cli::parse_from(["usbip-server"]);
         assert_eq!(cli.api_port, None, "no --api-port should mean None");
         assert_eq!(cli.port, 3240);
-        assert_eq!(cli.bind, "0.0.0.0");
+        assert_eq!(cli.bind, "::");
     }
 
     #[test]
@@ -340,6 +352,13 @@ mod tests {
         // `--bind-iface en0` → bind_iface is Some("en0"); bind stays at default.
         let cli = Cli::parse_from(["usbip-server", "--bind-iface", "en0"]);
         assert_eq!(cli.bind_iface.as_deref(), Some("en0"));
+    }
+
+    #[test]
+    fn cli_tailscale_excludes_other_addresses() {
+        assert!(Cli::parse_from(["usbip-server", "--tailscale"]).tailscale);
+        let both = ["usbip-server", "--tailscale", "--bind", "0.0.0.0"];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     type LookupFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;

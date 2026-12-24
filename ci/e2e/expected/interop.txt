@@ -9,3 +9,4 @@ our_client_lists_stock_server
 our_client_stock_server_hid
 our_client_stock_server_storage
 our_client_stock_server_acm
+latency_against_reference

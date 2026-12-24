@@ -213,6 +213,35 @@
         }
       }
     },
+    "/api/scan/tailscale": {
+      "post": {
+        "summary": "Discover USB/IP servers in the tailnet",
+        "description": "Asks the Tailscale client on this machine for its online peers and lists those that answer a USB/IP device list request. Peer data is only returned to the caller, and the response has no CORS headers, so other web sites cannot read it.",
+        "operationId": "postScanTailscale",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/TailscaleScanRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "List of discovered servers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/TailscaleServer" }
+                }
+              }
+            }
+          },
+          "503": { "description": "Tailscale is not installed or not connected" }
+        }
+      }
+    },
     "/api/events": {
       "get": {
         "summary": "WebSocket event stream",
@@ -375,16 +404,16 @@
       },
       "ConnectRequest": {
         "type": "object",
-        "required": ["host", "port", "busid"],
+        "required": ["host", "busid"],
         "properties": {
           "host": {
             "type": "string",
-            "description": "Remote server hostname or IP",
+            "description": "Host name or IP address of the server, optionally with :port",
             "example": "192.168.1.100"
           },
           "port": {
             "type": "integer",
-            "description": "Remote server wire port",
+            "description": "Wire port of the server; overrides one given in host. Default 3240",
             "minimum": 1,
             "maximum": 65535,
             "example": 3240
@@ -431,6 +460,30 @@
             "description": "Device bus ID to disconnect",
             "example": "1-1"
           }
+        }
+      },
+      "TailscaleScanRequest": {
+        "type": "object",
+        "properties": {
+          "port": { "type": "integer", "default": 3240, "description": "Port to try on every peer" }
+        }
+      },
+      "TailscaleServer": {
+        "type": "object",
+        "properties": {
+          "host": { "type": "string", "description": "MagicDNS name, or the address if there is none" },
+          "address": { "type": "string" },
+          "port": { "type": "integer" },
+          "os": { "type": "string" },
+          "devices": { "type": ["integer", "null"], "description": "Number of exported devices; null if the server only accepts encrypted clients" },
+          "path": {
+            "type": "object",
+            "properties": {
+              "type": { "type": "string", "enum": ["direct", "peer-relay", "derp", "unknown"] },
+              "via": { "type": "string", "description": "Address or DERP region; absent if unknown" }
+            }
+          },
+          "relayed": { "type": "boolean", "description": "Traffic takes a detour, which adds latency" }
         }
       },
       "ScanRequest": {

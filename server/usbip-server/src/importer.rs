@@ -18,11 +18,11 @@ pub fn build_remote_importer() -> Arc<dyn RemoteImporter + Send + Sync> {
 #[cfg(target_os = "linux")]
 mod vhci {
     use std::collections::HashMap;
-    use std::net::ToSocketAddrs;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use usbip_client::{Client, ClientConfig, ImportedDevice};
-    use usbip_core::error::{ErrorKind, UsbIpError, UsbIpResult};
+    use usbip_core::address::ServerAddr;
+    use usbip_core::error::{ErrorKind, UsbIpResult};
     use usbip_core::protocol::UsbIpDeviceEntry;
 
     use crate::api::RemoteImporter;
@@ -42,9 +42,7 @@ mod vhci {
     /// Both methods must run on a blocking thread of a tokio runtime.
     impl RemoteImporter for VhciImporter {
         fn import(&self, host: &str, port: u16, busid: &str) -> UsbIpResult<UsbIpDeviceEntry> {
-            let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| {
-                UsbIpError::from(ErrorKind::InvalidMessage(format!("{host} has no address")))
-            })?;
+            let addr = ServerAddr::new(host, port);
             // An import that ended by itself may be replaced.
             if self.devices().get(busid).is_some_and(|d| !d.is_closed()) {
                 return Err(ErrorKind::DeviceBusy(format!("{busid} is already imported")).into());

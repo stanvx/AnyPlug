@@ -4,14 +4,17 @@
 //! with Unix domain socket control.
 
 use clap::{Parser, Subcommand};
-use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[cfg(unix)]
 use usbip_client::daemon::{termination_signal, DaemonCommand, DaemonConfig, DaemonManager};
 use usbip_client::{Client, ClientConfig};
+use usbip_core::address::ServerAddr;
 use usbip_core::error::UsbIpResult;
+use usbip_core::tailscale::TailscaleServer;
+use usbip_core::USBIP_PORT;
 
 #[derive(Parser)]
 #[command(name = "usbip-client")]
@@ -23,20 +26,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Discover USB/IP servers on the local network (mDNS)
-    Discover,
+    /// Discover USB/IP servers on the local network (mDNS) or in a tailnet
+    Discover {
+        /// Ask the online peers of the local Tailscale client instead
+        #[arg(long)]
+        tailscale: bool,
+        /// Port to try on Tailscale peers
+        #[arg(long, default_value_t = USBIP_PORT, requires = "tailscale")]
+        port: u16,
+    },
     /// List devices exported by a server
     List {
-        /// Server address (host:port)
-        server: SocketAddr,
+        /// Server: host name or IP address, optionally with :port
+        server: ServerAddr,
         /// Use an encrypted tunnel (AnyPlug servers only)
         #[arg(long)]
         encrypt: bool,
     },
     /// Import a USB device from a server (foreground mode)
     Connect {
-        /// Server address (host:port)
-        server: SocketAddr,
+        /// Server: host name or IP address, optionally with :port
+        server: ServerAddr,
         /// Device bus ID to import
         busid: String,
         /// Don't auto-reconnect on disconnect
@@ -71,8 +81,8 @@ enum Commands {
 enum DaemonCtlAction {
     /// Tell the daemon to connect and import a device
     Connect {
-        /// Server address (host:port)
-        server: SocketAddr,
+        /// Server: host name or IP address, optionally with :port
+        server: ServerAddr,
         /// Device bus ID to import
         busid: String,
         /// Use an encrypted tunnel (AnyPlug servers only)
@@ -100,7 +110,12 @@ async fn main() -> UsbIpResult<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Discover => {
+        Commands::Discover { tailscale: true, port } => {
+            let client = Client::new(ClientConfig::default())?;
+            print_tailscale_servers(&client.discover_tailscale(port).await?);
+        },
+
+        Commands::Discover { .. } => {
             let config = ClientConfig { use_mdns: true, ..Default::default() };
             let client = Client::new(config)?;
             let servers = client.discover_servers()?;
@@ -116,14 +131,9 @@ async fn main() -> UsbIpResult<()> {
         },
 
         Commands::List { server, encrypt } => {
-            let config = ClientConfig {
-                server_addr: Some(server),
-                use_mdns: false,
-                encrypt,
-                ..Default::default()
-            };
+            let config = ClientConfig { use_mdns: false, encrypt, ..Default::default() };
             let client = Client::new(config)?;
-            let devices = client.list_remote_devices(server).await?;
+            let devices = client.list_remote_devices(server.clone()).await?;
 
             if devices.is_empty() {
                 println!("No exportable devices on {}", server);
@@ -143,7 +153,6 @@ async fn main() -> UsbIpResult<()> {
 
         Commands::Connect { server, busid, no_reconnect, encrypt } => {
             let config = ClientConfig {
-                server_addr: Some(server),
                 use_mdns: false,
                 auto_reconnect: !no_reconnect,
                 encrypt,
@@ -238,8 +247,31 @@ async fn main() -> UsbIpResult<()> {
     Ok(())
 }
 
+fn print_tailscale_servers(servers: &[TailscaleServer]) {
+    if servers.is_empty() {
+        println!("No online Tailscale peer answers USB/IP requests.");
+        return;
+    }
+    println!("USB/IP servers in the tailnet:");
+    for server in servers {
+        let devices = match server.devices {
+            Some(1) => "1 device".to_string(),
+            Some(count) => format!("{count} devices"),
+            None => "needs --encrypt".to_string(),
+        };
+        let address = ServerAddr::new(server.host.as_str(), server.port);
+        println!("  {address}  {}  {devices}  {}", server.address, server.path);
+    }
+    if servers.iter().any(|s| s.path.is_relayed()) {
+        println!();
+        println!("Warning: relayed connections take a detour and add latency to every input.");
+        println!("New connections often start relayed; check again in a few seconds, and see");
+        println!("docs/TAILSCALE.md if the path does not become direct.");
+    }
+}
+
 /// Import a device and keep it attached until a signal or a final failure.
-async fn connect(client: Client, server: SocketAddr, busid: &str) -> UsbIpResult<()> {
+async fn connect(client: Client, server: ServerAddr, busid: &str) -> UsbIpResult<()> {
     // Installed first, so a signal during the import cannot leave the device
     // attached.
     let signal = termination_signal()?;
@@ -247,7 +279,7 @@ async fn connect(client: Client, server: SocketAddr, busid: &str) -> UsbIpResult
 
     println!("Importing device {busid} from {server}...");
     let mut device = tokio::select! {
-        imported = client.import_device(server, busid) => imported?,
+        imported = client.import_device(server.clone(), busid) => imported?,
         _ = &mut signal => return Ok(()),
     };
     println!(

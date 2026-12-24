@@ -8,6 +8,8 @@
 //! - `GET  /api/status`     — server uptime, connections, URB throughput, error count
 //! - `GET  /api/devices`    — exported devices with VID, PID, status, connected client
 //! - `GET  /api/config`     — server configuration (secrets redacted)
+//! - `POST /api/scan`       — find servers on the local network (mDNS)
+//! - `POST /api/scan/tailscale` — find servers in the tailnet
 //! - `POST /api/connect`    — connect to a remote device
 //! - `POST /api/disconnect` — disconnect a specific device
 //! - `WS   /api/events`     — real-time event stream
@@ -36,8 +38,11 @@ use tower_http::cors::CorsLayer;
 use tracing::info;
 use utoipa::ToSchema;
 
+use usbip_core::address::ServerAddr;
 use usbip_core::error::{ErrorKind, UsbIpError, UsbIpResult};
 use usbip_core::protocol::UsbIpDeviceEntry;
+use usbip_core::tailscale::{self, PeerPath};
+use usbip_core::USBIP_PORT;
 
 use crate::exports::ExportRegistry;
 
@@ -193,8 +198,11 @@ pub(crate) struct DeviceResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub(crate) struct ConnectRequest {
+    /// Host name or IP address, optionally with a port.
     pub host: String,
-    pub port: u16,
+    /// Overrides a port in `host`. Default 3240.
+    #[serde(default)]
+    pub port: Option<u16>,
     pub busid: String,
 }
 
@@ -235,6 +243,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/events", get(ws_events))
         .route("/api/openapi.json", get(get_openapi))
         .layer(CorsLayer::permissive())
+        // Added after the CORS layer, so it does not apply: other web sites
+        // must not read who is in the tailnet.
+        .route("/api/scan/tailscale", post(post_scan_tailscale))
         .with_state(state)
 }
 
@@ -452,6 +463,64 @@ async fn post_scan(
     Json(servers)
 }
 
+/// Request body for `POST /api/scan/tailscale`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub(crate) struct TailscaleScanRequest {
+    /// Port to try on every peer. Default 3240.
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+/// A USB/IP server found among the peers of the local Tailscale client.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub(crate) struct TailscaleServerResponse {
+    /// MagicDNS name, or the address if there is none.
+    pub host: String,
+    pub address: String,
+    pub port: u16,
+    pub os: String,
+    /// Null if the server only accepts encrypted clients.
+    pub devices: Option<u32>,
+    /// `direct`, `peer-relay`, `derp` or `unknown`, with the address or region
+    /// in `via`.
+    #[schema(value_type = Object)]
+    pub path: PeerPath,
+    /// Traffic takes a detour, which adds latency.
+    pub relayed: bool,
+}
+
+/// `POST /api/scan/tailscale` — discover USB/IP servers in the tailnet.
+#[utoipa::path(
+    post,
+    path = "/api/scan/tailscale",
+    request_body = TailscaleScanRequest,
+    responses(
+        (status = 200, description = "Discovered servers", body = [TailscaleServerResponse]),
+        (status = 503, description = "Tailscale is not available", body = ApiErrorResponse),
+    ),
+)]
+async fn post_scan_tailscale(body: Option<Json<TailscaleScanRequest>>) -> impl IntoResponse {
+    let port = body.and_then(|Json(req)| req.port).unwrap_or(USBIP_PORT);
+    match tailscale::discover(port).await {
+        Ok(servers) => {
+            let servers: Vec<_> = servers
+                .into_iter()
+                .map(|s| TailscaleServerResponse {
+                    relayed: s.path.is_relayed(),
+                    address: s.address.to_string(),
+                    host: s.host,
+                    port: s.port,
+                    os: s.os,
+                    devices: s.devices,
+                    path: s.path,
+                })
+                .collect();
+            Json(servers).into_response()
+        },
+        Err(e) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e),
+    }
+}
+
 /// `POST /api/connect` — connect to a device on a remote server.
 #[utoipa::path(
     post,
@@ -468,9 +537,15 @@ async fn post_connect(
 ) -> impl IntoResponse {
     let importer = state.remote_importer.clone();
     let ConnectRequest { host, port, busid } = req;
+    let server = match host.parse::<ServerAddr>() {
+        Ok(server) => server,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
+    };
+    let port = port.unwrap_or(server.port());
     let imported = spawn_blocking(move || {
-        let entry = importer.import(&host, port, &busid)?;
-        let peer = (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next());
+        let host = server.host();
+        let entry = importer.import(host, port, &busid)?;
+        let peer = (host, port).to_socket_addrs().ok().and_then(|mut a| a.next());
         Ok::<_, UsbIpError>((entry, peer.unwrap_or(SocketAddr::from(([0, 0, 0, 0], port)))))
     })
     .await

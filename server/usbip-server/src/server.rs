@@ -2,31 +2,34 @@
 //!
 //! ```text
 //! serve()
-//!   ├─ accept loop, one task per connection
+//!   ├─ accept loop, one thread per connection
 //!   │    ├─ optional encrypted tunnel (OP_REQ_SECURE)
 //!   │    ├─ OP_REQ_DEVLIST -> OP_REP_DEVLIST, close
 //!   │    └─ OP_REQ_IMPORT  -> OP_REP_IMPORT, then the URB phase (session.rs)
 //!   └─ hotplug task: ends sessions of detached devices, refreshes mDNS
 //! ```
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures::future::{BoxFuture, FutureExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::{spawn_blocking, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, info_span, warn, Instrument};
 use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
 
+use usbip_core::address::listen;
 use usbip_core::error::{ErrorKind, UsbErrorCode, UsbIpError, UsbIpResult};
-use usbip_core::net::configure_tcp;
+use usbip_core::net::{clear_low_latency, configure_tcp};
 use usbip_core::protocol::{
-    encode_devlist_reply, encode_import_reply, parse_busid_field, OpCommon, UsbIpDeviceEntry,
-    BUSID_SIZE, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST, OP_REQ_IMPORT, OP_REQ_SECURE,
-    STATUS_ST_DEV_BUSY, STATUS_ST_DEV_ERR, STATUS_ST_NA, STATUS_ST_NODEV,
+    encode_devlist_reply, encode_import_reply, parse_busid_field, ExportedDevice, OpCommon,
+    UsbIpDeviceEntry, BUSID_SIZE, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST, OP_REQ_IMPORT,
+    OP_REQ_SECURE, STATUS_ST_DEV_BUSY, STATUS_ST_DEV_ERR, STATUS_ST_NA, STATUS_ST_NODEV,
 };
 use usbip_core::secure::{server_handshake, WireReader, WireWriter};
 use usbip_core::USBIP_VERSION;
@@ -38,6 +41,7 @@ use crate::exports::{ExportGuard, ExportRegistry};
 use crate::hotplug::{HotplugEvent, HotplugMonitor};
 use crate::importer::build_remote_importer;
 use crate::metrics;
+use crate::outbox::WireSink;
 use crate::session;
 use crate::usb::UsbDeviceManager;
 use crate::usb_backend::{UsbBackend, UsbSession};
@@ -48,9 +52,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once; further ones wait in the listen backlog.
 const MAX_CONNECTIONS: usize = 256;
+const CLASS_MASS_STORAGE: u8 = 0x08;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// IP address or host name. `::` means every address, IPv4 included.
     pub bind_address: String,
     pub port: u16,
     /// VID:PID pairs that may be listed and imported. Empty allows all.
@@ -71,7 +77,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            bind_address: "0.0.0.0".into(),
+            bind_address: "::".into(),
             port: 3240,
             allowed_vid_pid: Vec::new(),
             require_confirmation: true,
@@ -133,9 +139,8 @@ impl Server {
     /// Run the USB/IP server together with the REST API on `api_port`.
     pub async fn run_with_api(&self, api_port: u16) -> UsbIpResult<()> {
         let listener = self.bind().await?;
-        let api_addr = format!("{}:{}", self.config.bind_address, api_port);
-        let api_listener = TcpListener::bind(&api_addr).await?;
-        info!("REST API listening on {api_addr}");
+        let api_listener = listen(&self.config.bind_address, api_port).await?;
+        info!("REST API listening on {}", api_listener.local_addr()?);
         let router = api::build_router(Arc::new(self.app_state(api_port)));
         let api = tokio::spawn(async move {
             if let Err(e) = axum::serve(api_listener, router).await {
@@ -148,8 +153,7 @@ impl Server {
     }
 
     async fn bind(&self) -> UsbIpResult<TcpListener> {
-        let addr = format!("{}:{}", self.config.bind_address, self.config.port);
-        Ok(TcpListener::bind(&addr).await?)
+        listen(&self.config.bind_address, self.config.port).await
     }
 
     /// Stop accepting clients, end all sessions and give the devices back.
@@ -198,8 +202,14 @@ impl Server {
         loop {
             tokio::select! {
                 accepted = listener.accept(), if clients.len() < MAX_CONNECTIONS => match accepted {
-                    Ok((stream, peer)) => {
-                        clients.spawn(self.connection(stream, peer));
+                    // IPv4 clients of a dual-stack socket look like ::ffff:192.0.2.1.
+                    Ok((stream, peer)) => match self.start_connection(stream, canonical(peer)) {
+                        Ok(done) => {
+                            clients.spawn(async {
+                                let _ = done.await;
+                            });
+                        },
+                        Err(e) => warn!(%peer, "cannot serve client: {e}"),
                     },
                     Err(e) => {
                         // Out of file descriptors or an aborted connection;
@@ -213,11 +223,35 @@ impl Server {
         }
     }
 
-    fn connection(
+    /// Serve a client on a thread of its own. The receiver resolves when the
+    /// connection has ended.
+    ///
+    /// The shared runtime would pass a connection back and forth between its
+    /// threads, which adds a wakeup to many URBs. A thread that belongs to one
+    /// connection sleeps in the kernel until exactly its socket is readable.
+    fn start_connection(
         &self,
         stream: TcpStream,
         peer: SocketAddr,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    ) -> std::io::Result<oneshot::Receiver<()>> {
+        let stream = stream.into_std()?;
+        let connection = self.connection(peer);
+        let (finished, done) = oneshot::channel::<()>();
+        std::thread::Builder::new().name("usbip-client".into()).spawn(move || {
+            let _finished = finished;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(connection(stream)),
+                Err(e) => warn!(%peer, "cannot serve client: {e}"),
+            }
+        })?;
+        Ok(done)
+    }
+
+    fn connection(
+        &self,
+        peer: SocketAddr,
+    ) -> impl FnOnce(std::net::TcpStream) -> BoxFuture<'static, ()> + Send + 'static {
         let connection = Connection {
             usb: self.usb.clone(),
             exports: self.exports.clone(),
@@ -225,15 +259,23 @@ impl Server {
             shutdown: self.shutdown.clone(),
         };
         let span = info_span!("client", %peer, correlation_id = %Uuid::now_v7());
-        async move {
-            debug!("connected");
-            metrics::CLIENTS_CONNECTED.inc();
-            if let Err(e) = connection.handle(stream, peer).await {
-                warn!("connection failed: {e}");
+        move |stream| {
+            async move {
+                debug!("connected");
+                metrics::CLIENTS_CONNECTED.inc();
+                // Registers the socket with the runtime of this thread.
+                let result = match TcpStream::from_std(stream) {
+                    Ok(stream) => connection.handle(stream, peer).await,
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = result {
+                    warn!("connection failed: {e}");
+                }
+                metrics::CLIENTS_CONNECTED.dec();
             }
-            metrics::CLIENTS_CONNECTED.dec();
+            .instrument(span)
+            .boxed()
         }
-        .instrument(span)
     }
 
     /// Apply hotplug events. Never returns, so it can be raced against the
@@ -405,10 +447,10 @@ impl Connection {
     ) -> UsbIpResult<()>
     where
         R: AsyncRead + Unpin,
-        W: AsyncWrite + Unpin,
+        W: AsyncWrite + WireSink + AsRef<TcpStream> + Unpin,
     {
         let cancel = self.shutdown.child_token();
-        let (export, entry) = match self.open_export(busid, peer, cancel.clone()).await {
+        let (export, device) = match self.open_export(busid, peer, cancel.clone()).await {
             Ok(opened) => opened,
             Err((status, e)) => {
                 warn!(%busid, status, "import refused: {e}");
@@ -416,11 +458,15 @@ impl Connection {
                 return writer.write_all(reply.as_bytes()).await;
             },
         };
-        info!(%busid, encrypted = matches!(writer, WireWriter::Secure(_)), "device imported");
+        if device.interfaces.iter().any(|i| i.class == CLASS_MASS_STORAGE) {
+            // Bulk data does not belong in the voice queue of a Wi-Fi network.
+            clear_low_latency(writer.get_ref().as_ref());
+        }
+        info!(%busid, encrypted = writer.is_encrypted(), "device imported");
 
         let bandwidth =
             self.config.per_client_bandwidth.unwrap_or(self.config.max_bandwidth).into_bucket();
-        let result = match writer.write_all(&encode_import_reply(&entry)).await {
+        let result = match writer.write_all(&encode_import_reply(&device.entry)).await {
             Ok(()) => session::run(reader, writer, export.usb.clone(), cancel, bandwidth).await,
             Err(e) => Err(e),
         };
@@ -441,22 +487,30 @@ impl Connection {
         busid: &str,
         peer: SocketAddr,
         cancel: CancellationToken,
-    ) -> Result<(ActiveExport, UsbIpDeviceEntry), (u32, UsbIpError)> {
+    ) -> Result<(ActiveExport, ExportedDevice), (u32, UsbIpError)> {
         let usb = self.usb.clone();
         let exports = self.exports.clone();
         let busid = busid.to_string();
         blocking(move || {
-            let entry = usb.get_device_entry(&busid).ok_or_else(|| {
+            let device = usb.find(&busid).ok_or_else(|| {
                 (STATUS_ST_NODEV, UsbIpError::from(ErrorKind::DeviceNotFound(busid.clone())))
             })?;
-            let guard = exports.reserve(peer, entry.clone(), cancel).ok_or_else(|| {
+            let guard = exports.reserve(peer, device.entry.clone(), cancel).ok_or_else(|| {
                 (STATUS_ST_DEV_BUSY, UsbIpError::from(ErrorKind::DeviceBusy(busid.clone())))
             })?;
             let session = usb.open(&busid).map_err(|e| (import_status(&e), e))?;
-            Ok((ActiveExport { usb: session, _guard: guard }, entry))
+            Ok((ActiveExport { usb: session, _guard: guard }, device))
         })
         .await
         .unwrap_or_else(|e| Err((STATUS_ST_DEV_ERR, e)))
+    }
+}
+
+fn canonical(peer: SocketAddr) -> SocketAddr {
+    match peer.ip().to_canonical() {
+        // An IPv6 address also has a scope that must be kept.
+        IpAddr::V6(_) => peer,
+        v4 => SocketAddr::new(v4, peer.port()),
     }
 }
 
