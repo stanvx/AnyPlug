@@ -21,7 +21,7 @@ use usbip_core::tailscale::TailscaleServer;
 use usbip_core::USBIP_PORT;
 
 #[derive(Parser)]
-#[command(name = "usbip-client")]
+#[command(name = "usbip-client", version)]
 #[command(about = "USB/IP Client — Import USB devices over the network")]
 struct Cli {
     #[command(subcommand)]

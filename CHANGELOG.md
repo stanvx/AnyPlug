@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `usbip-server pair` and `usbip-client pair HOST CODE`, or in the Windows app.
   Paired sessions are authenticated and encrypted. The kernel's `usbip` tool, the
   Android app and older versions need a server with `--allow-unpaired`.
+- **Breaking: the wire format is that of the Linux kernel.** AnyPlug works with
+  Linux's `usbip` and `usbipd` now, and no longer with AnyPlug up to v0.5.1.
+  Update both sides.
 - **Breaking: the REST API needs a token** (`usbip-server token`), listens on
   127.0.0.1 unless `--api-bind` is given, and refuses web pages of other origins
   unless `--api-allow-origin` names them. The web console asks for the token.
@@ -20,6 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is no longer accepted. `--encrypt` now requires pairing.
 - mDNS announcements list devices only with `--allow-unpaired`.
 - Containers keep their state in the volume `/var/lib/anyplug`.
+- **Breaking: `packaging/install.sh` replaces the scripts for Raspberry Pi,
+  RetroPie, Lakka and Steam Link**, which installed services that could not start
+  and changed kernel settings. Options of the service are in
+  `/etc/anyplug/server.env` instead of `usbip-server.conf`.
+- **Breaking: release files are archives** such as
+  `usbip-server-x86_64-linux.tar.gz`, with the systemd or launchd service inside
+  and checksums in `SHA256SUMS`. They used to be bare programs.
+- `usbip-server list` shows the names of devices on Linux, and bus IDs first.
+- `usbip-server pair`, `clients`, `revoke` and `token`, and `usbip-client pair`
+  and `connect`, stop with the right command if `sudo` is missing, instead of
+  using keys that the service does not know.
+- The Home Assistant add-on uses the released server and needs no extra
+  privileges. It supports `amd64` and `aarch64`.
+
+### Removed
+
+- The launchd job `com.anyplug.usbip-server`; use
+  `io.github.stanvx.anyplug.server`, which the installer sets up.
 
 ### Deprecated
 
@@ -31,6 +52,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `unpair`.
 - `--allow-plaintext` and `--plaintext`: authenticated but unencrypted import for
   networks that are protected otherwise.
+- Installation, update and removal with `packaging/install.sh`, on Linux with
+  systemd services that have no more rights than they need, and for the macOS
+  server.
+- `--tailscale` for the server and `discover --tailscale` for the client, see
+  [docs/TAILSCALE.md](docs/TAILSCALE.md).
+- A macOS client, unconfirmed, and usable only in a build that Apple's
+  entitlement was granted for.
+- The Windows installer is part of releases, and keeps a running service working
+  during an update.
+- The Windows client attaches devices with the usbip-win2 driver.
+- Host names and IPv6 addresses everywhere.
+- Lower latency in the server, packet priority on Wi-Fi, and lost connections are
+  noticed within 8 seconds, see [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- `--version` for `usbip-server` and `usbip-client`.
+- [docs/HARDWARE-TESTS.md](docs/HARDWARE-TESTS.md), a checklist for real devices.
+
+### Fixed
+
+- Errors say what to do when the server is off, the computer does not answer, the
+  port is taken, or a container has no USB access.
+- Documentation no longer mentions commands, packages, store listings and latency
+  figures that do not exist.
 
 ## [0.5.0] - 2026-06-21
 

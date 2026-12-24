@@ -15,7 +15,7 @@ use usbip_server::usb_backend::{make_test_entry, FakeBackend};
 use usbip_server::{metrics, pairing_cli, BandwidthLimit, Server, ServerConfig};
 
 #[derive(Parser, Debug, Clone, PartialEq)]
-#[command(name = "usbip-server")]
+#[command(name = "usbip-server", version)]
 #[command(about = "USB/IP Server — Export USB devices over the network")]
 pub struct Cli {
     #[command(subcommand)]
