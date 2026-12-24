@@ -16,7 +16,7 @@
 //! All errors follow the structured `UsbIpError` format with correlation IDs.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,12 +31,15 @@ use axum::{
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
+use tokio::task::spawn_blocking;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 use utoipa::ToSchema;
 
 use usbip_core::error::{ErrorKind, UsbIpError, UsbIpResult};
 use usbip_core::protocol::UsbIpDeviceEntry;
+
+use crate::exports::ExportRegistry;
 
 /// Capacity of the latency broadcast channel. Sized so a slow WS client
 /// can miss ~1s of samples before lagging.
@@ -62,8 +65,11 @@ pub fn new_latency_sender() -> broadcast::Sender<LatencySample> {
 pub struct AppState {
     /// Server start timestamp (for uptime calculation).
     pub start_time: Instant,
-    /// Active exports: busid -> (client_addr, device_info).
-    pub exports: Arc<Mutex<HashMap<String, (SocketAddr, UsbIpDeviceEntry)>>>,
+    /// Local devices in use by remote clients.
+    pub exports: Arc<ExportRegistry>,
+    /// Remote devices imported here through `POST /api/connect`:
+    /// busid -> (server address, device record).
+    pub imports: Arc<Mutex<HashMap<String, (SocketAddr, UsbIpDeviceEntry)>>>,
     /// Source of truth for device listing — wired from `Server::usb` or
     /// from `Server::with_backend(FakeBackend)` in tests.
     pub device_lister: Arc<dyn DeviceLister + Send + Sync>,
@@ -77,9 +83,8 @@ pub struct AppState {
     /// `RwLock` so `PUT /api/config` can update without re-allocating
     /// the whole `AppState`.
     pub config: Arc<tokio::sync::RwLock<ApiConfig>>,
-    /// Broadcast channel for per-URB latency samples. The URB forwarding
-    /// loop in `handle_urb_loop` is the producer; the WS handler in
-    /// `/api/events` is the consumer.
+    /// Broadcast channel for per-URB latency samples, consumed by the WS
+    /// handler in `/api/events`. Nothing produces samples yet.
     pub latency_tx: broadcast::Sender<LatencySample>,
 }
 
@@ -103,16 +108,14 @@ pub trait MdnsBrowser {
 }
 
 /// Trait abstracting remote device import — injected so the API handler
-/// can run in tests without a real `usbip_client` (which needs `/dev/vhci`).
+/// can run in tests without a real `usbip_client` (which needs the vhci driver). Both methods may
+/// block; they are called on a blocking thread.
 pub trait RemoteImporter {
     /// Import the device `busid` from `host:port`. Returns the device
     /// entry on success.
     fn import(&self, host: &str, port: u16, busid: &str) -> UsbIpResult<UsbIpDeviceEntry>;
 
-    /// Abort the in-flight URB forwarding task for a previously-imported
-    /// `busid`. Called by `POST /api/disconnect` so the server signals
-    /// the live connection rather than just dropping the bookkeeping
-    /// entry. No-op when there is no live task for the busid.
+    /// Detach a device imported earlier. Does nothing if there is none.
     fn abort(&self, busid: &str);
 }
 
@@ -248,9 +251,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 )]
 async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let uptime = state.start_time.elapsed().as_secs_f64();
-    let active = state.exports.lock().await.len();
+    let active = state.exports.len() + state.imports.lock().await.len();
+    let devices_count = list_devices(&state).await.len();
     let cfg = state.config.read().await;
-    let devices_count = state.device_lister.list_devices().len();
 
     Json(StatusResponse {
         status: "running".to_string(),
@@ -267,6 +270,12 @@ async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     })
 }
 
+/// Enumerate devices off the async threads, since libusb may block.
+async fn list_devices(state: &AppState) -> Vec<UsbIpDeviceEntry> {
+    let lister = state.device_lister.clone();
+    spawn_blocking(move || lister.list_devices()).await.unwrap_or_default()
+}
+
 /// `GET /api/devices` — list exportable devices.
 #[utoipa::path(
     get,
@@ -276,19 +285,16 @@ async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ),
 )]
 async fn get_devices(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let devices = state.device_lister.list_devices();
-
-    let exports = state.exports.lock().await;
-
-    let response: Vec<DeviceResponse> = devices
+    let response: Vec<DeviceResponse> = list_devices(&state)
+        .await
         .into_iter()
         .map(|dev| {
             let busid = dev.busid_str().to_string();
-            let is_exported = exports.contains_key(&busid);
-            let connected_client = exports.get(&busid).map(|(addr, _)| addr.to_string());
+            let connected_client = state.exports.get(&busid).map(|e| e.peer.to_string());
+            let status = if connected_client.is_some() { "exported" } else { "available" };
 
             DeviceResponse {
-                status: if is_exported { "exported".to_string() } else { "available".to_string() },
+                status: status.to_string(),
                 connected_client,
                 busid,
                 vid: dev.vid(),
@@ -441,7 +447,8 @@ async fn post_scan(
     body: Option<Json<ScanRequest>>,
 ) -> impl IntoResponse {
     let timeout = body.and_then(|Json(req)| req.timeout_secs).unwrap_or(5).clamp(1, 30);
-    let servers = state.mdns_browser.browse(timeout);
+    let browser = state.mdns_browser.clone();
+    let servers = spawn_blocking(move || browser.browse(timeout)).await.unwrap_or_default();
     Json(servers)
 }
 
@@ -459,17 +466,20 @@ async fn post_connect(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ConnectRequest>,
 ) -> impl IntoResponse {
-    match state.remote_importer.import(&req.host, req.port, &req.busid) {
-        Ok(entry) => {
+    let importer = state.remote_importer.clone();
+    let ConnectRequest { host, port, busid } = req;
+    let imported = spawn_blocking(move || {
+        let entry = importer.import(&host, port, &busid)?;
+        let peer = (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next());
+        Ok::<_, UsbIpError>((entry, peer.unwrap_or(SocketAddr::from(([0, 0, 0, 0], port)))))
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e).into()));
+    match imported {
+        Ok((entry, peer)) => {
             let busid = entry.busid_str().to_string();
-            let vid = entry.vid();
-            let pid = entry.pid();
-            // Record the export under the loopback peer address — the
-            // remote side is identified by host:port in the request.
-            let peer = format!("{}:{}", req.host, req.port)
-                .parse()
-                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-            state.exports.lock().await.insert(busid.clone(), (peer, entry));
+            let (vid, pid) = (entry.vid(), entry.pid());
+            state.imports.lock().await.insert(busid.clone(), (peer, entry));
             (StatusCode::OK, Json(ConnectResponse { busid, vid, pid, status: "imported" }))
                 .into_response()
         },
@@ -491,34 +501,24 @@ fn error_response(status: StatusCode, err: &UsbIpError) -> axum::response::Respo
 }
 
 /// `POST /api/disconnect` — disconnect a specific device.
-/// `POST /api/disconnect` — disconnect a specific device.
 ///
-/// Removes the export from the in-memory `exports` map AND signals the
-/// `RemoteImporter` so the live TCP stream / URB forwarding task gets
-/// aborted. Without the importer signal the audit identifies this as
-/// a partial fix: the bookkeeping entry is dropped but the connection
-/// lives on until the client side closes.
+/// A device imported through `POST /api/connect` is detached. Otherwise, if
+/// `busid` names a local device that a remote client is using, that session is
+/// ended.
 async fn post_disconnect(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DisconnectRequest>,
 ) -> impl IntoResponse {
-    // Signal the importer first so the live task is aborted even if
-    // the exports map is missing the entry (e.g. server restarted
-    // between connect and disconnect). Idempotent on the trait side.
-    state.remote_importer.abort(&req.busid);
-
-    let mut exports = state.exports.lock().await;
-    match exports.remove(&req.busid) {
-        Some(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"busid": req.busid, "status": "disconnected"})),
-        )
-            .into_response(),
-        None => {
-            let err = UsbIpError::from(ErrorKind::DeviceNotFound(req.busid.clone()));
-            error_response(StatusCode::NOT_FOUND, &err)
-        },
+    let imported = state.imports.lock().await.remove(&req.busid).is_some();
+    if imported {
+        let importer = state.remote_importer.clone();
+        let busid = req.busid.clone();
+        let _ = spawn_blocking(move || importer.abort(&busid)).await;
+    } else if state.exports.end_session(&req.busid).is_none() {
+        let err = UsbIpError::from(ErrorKind::DeviceNotFound(req.busid));
+        return error_response(StatusCode::NOT_FOUND, &err);
     }
+    Json(serde_json::json!({"busid": req.busid, "status": "disconnected"})).into_response()
 }
 
 /// `WS /api/events` — WebSocket event stream.

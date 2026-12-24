@@ -9,9 +9,12 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
-use usbip_core::protocol::{UsbIpDeviceEntry, U16BE, U32BE};
+use usbip_core::protocol::UsbIpDeviceEntry;
 use usbip_server::api::DeviceLister;
+use usbip_server::usb_backend::make_test_entry;
+use usbip_server::ExportRegistry;
 
 // ── Mock device manager ────────────────────────────────────────────
 
@@ -19,35 +22,8 @@ struct MockDeviceManager;
 
 impl DeviceLister for MockDeviceManager {
     fn list_devices(&self) -> Vec<UsbIpDeviceEntry> {
-        vec![make_device_entry("1-1", 0x046d, 0xc261), make_device_entry("1-2", 0x8087, 0x0024)]
+        vec![make_test_entry("1-1", 0x046d, 0xc261), make_test_entry("1-2", 0x8087, 0x0024)]
     }
-}
-
-fn make_device_entry(busid: &str, vid: u16, pid: u16) -> UsbIpDeviceEntry {
-    let mut entry = UsbIpDeviceEntry {
-        path: [0u8; 256],
-        busid: [0u8; 32],
-        busnum: U32BE::new(1),
-        devnum: U32BE::new(1),
-        speed: U32BE::new(3),
-        id_vendor: U16BE::new(vid),
-        id_product: U16BE::new(pid),
-        bcd_device: U16BE::new(0x0100),
-        b_device_class: 0,
-        b_device_sub_class: 0,
-        b_device_protocol: 0,
-        b_configuration_value: 1,
-        b_num_configurations: 1,
-        b_num_interfaces: 1,
-    };
-    let busid_bytes = busid.as_bytes();
-    let copy_len = busid_bytes.len().min(31);
-    entry.busid[..copy_len].copy_from_slice(&busid_bytes[..copy_len]);
-    let path = format!("/sys/bus/usb/devices/{}", busid);
-    let path_bytes = path.as_bytes();
-    let copy_len = path_bytes.len().min(255);
-    entry.path[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
-    entry
 }
 
 // ── Test fixture ───────────────────────────────────────────────────
@@ -55,11 +31,11 @@ fn make_device_entry(busid: &str, vid: u16, pid: u16) -> UsbIpDeviceEntry {
 /// Helper to build an app for testing.
 /// Returns an axum `Router` with a mock device manager injected.
 fn test_app() -> axum::Router {
-    test_app_with_exports(HashMap::new())
+    test_app_with_exports(ExportRegistry::new())
 }
 
-/// Build a test app with pre-populated exports map.
-fn test_app_with_exports(exports: HashMap<String, (SocketAddr, UsbIpDeviceEntry)>) -> axum::Router {
+/// Build a test app with a pre-populated export registry.
+fn test_app_with_exports(exports: Arc<ExportRegistry>) -> axum::Router {
     use usbip_server::api;
 
     struct FailingImporter;
@@ -79,7 +55,8 @@ fn test_app_with_exports(exports: HashMap<String, (SocketAddr, UsbIpDeviceEntry)
 
     let state = api::AppState {
         start_time: std::time::Instant::now(),
-        exports: Arc::new(Mutex::new(exports)),
+        exports,
+        imports: Arc::default(),
         device_lister: Arc::new(MockDeviceManager),
         mdns_browser: Arc::new(EmptyBrowser),
         remote_importer: Arc::new(FailingImporter),
@@ -218,7 +195,7 @@ async fn test_get_config_returns_200() {
 /// `POST /api/connect` surfaces importer failures as a structured error
 /// (5xx + `correlation_id` + `category` + `message`).
 #[tokio::test]
-async fn test_post_connect_returns_501() {
+async fn test_post_connect_reports_importer_failure() {
     let app = test_app();
     let (status, body) = post_json(
         app,
@@ -232,8 +209,7 @@ async fn test_post_connect_returns_501() {
     .await;
 
     // The fixture's `FailingImporter` returns a permanent error, so the
-    // handler responds 500 with a structured `ApiErrorResponse`. The
-    // 501 path existed only while the handler was a stub.
+    // handler responds 500 with a structured `ApiErrorResponse`.
     assert!(status.is_server_error(), "expected a 5xx failure, got {}", status);
     assert_structured_error(&body);
 }
@@ -241,7 +217,7 @@ async fn test_post_connect_returns_501() {
 /// `POST /api/disconnect` for an unknown busid returns 404 with a
 /// structured `ApiErrorResponse`.
 #[tokio::test]
-async fn test_post_disconnect_returns_501() {
+async fn test_post_disconnect_unknown_device_returns_404() {
     let app = test_app();
     let (status, body) = post_json(
         app,
@@ -254,6 +230,25 @@ async fn test_post_disconnect_returns_501() {
 
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_structured_error(&body);
+}
+
+/// `POST /api/disconnect` for a local device ends the remote client's session.
+#[tokio::test]
+async fn test_post_disconnect_ends_export_session() {
+    let exports = ExportRegistry::new();
+    let session = CancellationToken::new();
+    let _reserved = exports
+        .reserve(
+            SocketAddr::from(([192, 168, 1, 5], 45231)),
+            make_test_entry("1-1", 0x046d, 0xc261),
+            session.clone(),
+        )
+        .unwrap();
+    let app = test_app_with_exports(exports);
+    let (status, _) =
+        post_json(app, "/api/disconnect", &serde_json::json!({ "busid": "1-1" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(session.is_cancelled());
 }
 
 /// All error responses should include correlation_id, category, and message.
@@ -293,10 +288,10 @@ async fn test_get_openapi_returns_200() {
 async fn test_exported_device_shows_client() {
     use std::net::SocketAddrV4;
 
-    let mut exports = HashMap::new();
-    let device = make_device_entry("1-1", 0x046d, 0xc261);
+    let exports = ExportRegistry::new();
+    let device = make_test_entry("1-1", 0x046d, 0xc261);
     let addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new([192, 168, 1, 5].into(), 45231));
-    exports.insert("1-1".to_string(), (addr, device.clone()));
+    let _reserved = exports.reserve(addr, device, CancellationToken::new()).unwrap();
 
     let app = test_app_with_exports(exports);
     let (status, body) = get_json(app, "/api/devices").await;
@@ -320,12 +315,12 @@ async fn test_exported_device_shows_client() {
 }
 
 /// `POST /api/connect` against a working importer returns 200 with the
-/// device entry shape and records the import in the exports map. The
+/// device entry shape and records the import. The
 /// audit's acceptance criterion: the importer is actually called with
 /// the host/port/busid from the request body, and the response carries
 /// the imported VID/PID.
 #[tokio::test]
-async fn test_post_connect_calls_importer_and_records_export() {
+async fn test_post_connect_calls_importer_and_records_import() {
     use usbip_server::api::RemoteImporter;
 
     struct RecordingImporter {
@@ -350,11 +345,13 @@ async fn test_post_connect_calls_importer_and_records_export() {
 
     let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, u16, String)>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let entry = make_device_entry("1-1", 0x046d, 0xc261);
+    let entry = make_test_entry("1-1", 0x046d, 0xc261);
+    let imports: Arc<Mutex<HashMap<String, (SocketAddr, UsbIpDeviceEntry)>>> = Arc::default();
 
     let state = usbip_server::api::AppState {
         start_time: std::time::Instant::now(),
-        exports: Arc::new(Mutex::new(HashMap::new())),
+        exports: ExportRegistry::new(),
+        imports: imports.clone(),
         device_lister: Arc::new(MockDeviceManager),
         mdns_browser: Arc::new(EmptyBrowser),
         remote_importer: Arc::new(RecordingImporter { seen: seen.clone(), entry }),
@@ -388,17 +385,21 @@ async fn test_post_connect_calls_importer_and_records_export() {
     assert_eq!(body["pid"], 0xc261);
 
     // The importer must have been called with the request's host/port/busid.
-    let calls = seen.lock().unwrap();
+    let calls = seen.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "importer should be called exactly once");
     assert_eq!(calls[0].0, "192.168.1.21");
     assert_eq!(calls[0].1, 3240);
     assert_eq!(calls[0].2, "1-1");
+
+    // Recorded as an import, so the local device 1-1 stays available.
+    let peer = imports.lock().await["1-1"].0;
+    assert_eq!(peer.to_string(), "192.168.1.21:3240");
 }
 
-/// `POST /api/disconnect` for a known export calls `RemoteImporter::abort`
+/// `POST /api/disconnect` for an imported device calls `RemoteImporter::abort`
 /// with the busid and returns 200. The audit's acceptance criterion:
-/// disconnect must signal the running importer, not just remove from
-/// the in-memory exports map.
+/// disconnect must signal the running importer, not just drop the
+/// bookkeeping entry.
 #[tokio::test]
 async fn test_post_disconnect_calls_importer_abort() {
     use usbip_server::api::RemoteImporter;
@@ -424,13 +425,14 @@ async fn test_post_disconnect_calls_importer_abort() {
 
     let aborted: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let entry = make_device_entry("1-1", 0x046d, 0xc261);
-    let mut exports = HashMap::new();
-    exports.insert("1-1".to_string(), (SocketAddr::from(([127, 0, 0, 1], 0)), entry));
+    let entry = make_test_entry("1-1", 0x046d, 0xc261);
+    let mut imports = HashMap::new();
+    imports.insert("1-1".to_string(), (SocketAddr::from(([127, 0, 0, 1], 0)), entry));
 
     let state = usbip_server::api::AppState {
         start_time: std::time::Instant::now(),
-        exports: Arc::new(Mutex::new(exports)),
+        exports: ExportRegistry::new(),
+        imports: Arc::new(Mutex::new(imports)),
         device_lister: Arc::new(MockDeviceManager),
         mdns_browser: Arc::new(EmptyBrowser),
         remote_importer: Arc::new(AbortRecordingImporter { aborted: aborted.clone() }),

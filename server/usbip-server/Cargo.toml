@@ -17,9 +17,9 @@ path = "src/bin/benchmark.rs"
 usbip-core = { path = "../../shared/usbip-core" }
 zerocopy = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
-thiserror = { workspace = true }
 rusb = { workspace = true }
 mdns-sd = { workspace = true }
 clap = { workspace = true }
@@ -28,8 +28,6 @@ gethostname = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
-ring = { workspace = true }
-byteorder = { workspace = true }
 uuid.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["cors"] }
@@ -44,8 +42,8 @@ prometheus = { version = "0.13", features = ["process"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Linux-only: the client opens `/dev/vhci`, which only exists on
-# Linux. macOS / Windows builds use the `UnsupportedImporter` stub.
+# Linux-only: importing needs the vhci-hcd kernel driver. macOS and Windows
+# builds use the `UnsupportedImporter` stub.
 [target.'cfg(target_os = "linux")'.dependencies]
 usbip-client = { path = "../../client/usbip-client" }
 

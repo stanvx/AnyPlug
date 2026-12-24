@@ -204,6 +204,7 @@ fn run_client(
                     usbip_client::ReconnectConfig::no_retry()
                 },
                 tcp_nodelay: true,
+                encrypt: false,
             })?;
 
             let servers = client.discover_servers()?;
@@ -233,13 +234,12 @@ fn run_client(
 
             // Import the first device if busid not specified
             let target_busid = busid.unwrap_or_else(|| devices[0].busid_str().to_string());
-            let _imported = client.import_device(addr, &target_busid).await?;
+            let mut imported = client.import_device(addr, &target_busid).await?;
             println!("Imported device {target_busid} from {addr}");
 
-            // Keep alive
-            loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;
-            }
+            // Dropping the handle would detach the device.
+            imported.wait_closed().await?;
+            Ok(())
         })
     } else {
         let addr: std::net::SocketAddr =
@@ -258,6 +258,7 @@ fn run_client(
                     usbip_client::ReconnectConfig::no_retry()
                 },
                 tcp_nodelay: true,
+                encrypt: false,
             })?;
 
             let devices = client.list_remote_devices(addr).await?;
@@ -274,17 +275,12 @@ fn run_client(
             }
 
             let target_busid = busid.unwrap_or_else(|| devices[0].busid_str().to_string());
-            let _imported = client.import_device(addr, &target_busid).await?;
+            let mut imported = client.import_device(addr, &target_busid).await?;
             println!("Imported device {target_busid} from {addr}");
 
-            // Keep alive / auto-reconnect
-            if auto_reconnect {
-                // wait indefinitely — the client handles reconnection internally
-                loop {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;
-                }
-            }
-
+            // The client reconnects on its own if that is enabled. Dropping the
+            // handle would detach the device.
+            imported.wait_closed().await?;
             Ok(())
         })
     }

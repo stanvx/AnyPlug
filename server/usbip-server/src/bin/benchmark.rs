@@ -1,6 +1,6 @@
 //! USB/IP server performance benchmark.
 //!
-//! Measures URB buffer pool throughput and batch submission latency.
+//! Measures URB buffer pool throughput and reply encoding time.
 //! Outputs JSON for CI parsing.
 //!
 //! ## CI Integration
@@ -42,7 +42,7 @@ fn main() {
     let results = vec![
         bench_pool_acquire_release(cli.iterations, 64),
         bench_pool_acquire_release(cli.iterations, 16 * 1024),
-        bench_batcher_push_flush(cli.iterations),
+        bench_reply_encode(cli.iterations),
     ];
 
     match cli.format.as_str() {
@@ -108,41 +108,20 @@ fn bench_pool_acquire_release(iterations: u32, capacity: usize) -> BenchmarkResu
     compute_stats(&mut samples, &format!("pool_acquire_{}_byte", capacity), iterations, total)
 }
 
-fn bench_batcher_push_flush(iterations: u32) -> BenchmarkResult {
-    use usbip_core::protocol::{U32BE, URB_DIR_IN};
-    use usbip_core::urb::UsbIpCmdSubmit;
-    use usbip_server::UrbBatcher;
-    use usbip_server::UrbResult;
+fn bench_reply_encode(iterations: u32) -> BenchmarkResult {
+    use usbip_core::urb::RetSubmit;
+    use usbip_core::wire::encode_ret_submit;
 
-    let mut batcher = UrbBatcher::new();
+    let data = [0xAB; 64];
     let mut samples = Vec::with_capacity(iterations as usize);
-
-    let cmd = UsbIpCmdSubmit {
-        seqnum: U32BE::new(1),
-        devid: U32BE::new(1),
-        direction: U32BE::new(1),
-        ep: U32BE::new(0x81),
-        transfer_flags: U32BE::new(URB_DIR_IN),
-        transfer_buffer_length: U32BE::new(64),
-        start_frame: U32BE::new(0),
-        number_of_packets: U32BE::new(0),
-        interval: U32BE::new(0),
-        setup: [0u8; 8],
-    };
-    let result = UrbResult { status: 0, actual_length: 64, data: vec![0xAB; 64] };
-
-    let mut i = 0u32;
     let start = Instant::now();
-    while i < iterations {
+    for seqnum in 0..iterations {
         let t0 = Instant::now();
-        batcher.push(&cmd, &result);
-        if i % 8 == 7 {
-            batcher.flush();
-        }
+        let ret = RetSubmit { seqnum, actual_length: 64, ..RetSubmit::default() };
+        std::hint::black_box(encode_ret_submit(&ret, &data, &[]));
         samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-        i += 1;
     }
     let total = start.elapsed();
 
-    compute_stats(&mut samples, "batcher_push_flush", iterations, total)
+    compute_stats(&mut samples, "reply_encode_64_byte", iterations, total)
 }

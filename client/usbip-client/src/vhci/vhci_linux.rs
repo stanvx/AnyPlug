@@ -1,123 +1,258 @@
-//! Linux/Android VHCI backend.
+//! Linux and Android backend: the `vhci_hcd` kernel module.
 //!
-//! Uses the vhci-hcd kernel module which creates virtual USB host
-//! controllers via sysfs (`/sys/devices/platform/vhci_hcd.0`).
-//! Android shares the same sysfs interface.
+//! The module is controlled through files in sysfs:
+//!
+//! - `status`, `status.1`, ...: one line per port, one file per controller
+//! - `attach`: write `port sockfd devid speed` to attach a socket
+//! - `detach`: write `port` to detach
+//!
+//! `sockfd` must be open in the process that writes it. The kernel takes its
+//! own reference, so the descriptor can be closed afterwards.
 
 use std::fs;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
-use usbip_core::error::*;
+use usbip_core::error::{ErrorKind, UsbIpError, UsbIpResult};
+use usbip_core::protocol::UsbIpDeviceEntry;
 
-use crate::vhci::{VhciBackend, VhciDevice};
+use super::{AttachStream, VhciBackend, VhciPort};
 
-/// Linux/Android VHCI backend using sysfs.
+const SYSFS_PATH: &str = "/sys/devices/platform/vhci_hcd.0";
+
+/// `sta` column values, from `enum usbip_device_status`.
+const PORT_FREE: u32 = 4;
+const PORT_NOT_ASSIGNED: u32 = 5;
+const PORT_USED: u32 = 6;
+
+/// Kernel `enum usb_device_speed`.
+const SPEED_LOW: u32 = 1;
+const SPEED_HIGH: u32 = 3;
+const SPEED_SUPER: u32 = 5;
+const SPEED_SUPER_PLUS: u32 = 6;
+
+/// Attempts to claim a port when another process takes the free one first.
+const ATTACH_ATTEMPTS: usize = 8;
+const MODULE_TIMEOUT: Duration = Duration::from_secs(2);
+const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 pub(super) struct LinuxVhciBackend {
-    /// Sysfs path to the VHCI controller.
-    sysfs_path: PathBuf,
-    /// Number of VHCI ports to manage.
-    #[allow(dead_code)]
-    num_ports: u32,
+    sysfs: PathBuf,
 }
 
 impl LinuxVhciBackend {
-    pub(super) fn new() -> UsbIpResult<Self> {
-        let vhci_path = PathBuf::from("/sys/devices/platform/vhci_hcd.0");
-        let num_ports = if vhci_path.exists() {
-            fs::read_dir(vhci_path.join("status")).map(|d| d.count() as u32).unwrap_or(8)
-        } else {
-            warn!("vhci-hcd kernel module not loaded. Trying to load...");
-            if std::process::Command::new("modprobe").arg("vhci-hcd").status().is_err() {
-                return Err(ErrorKind::NotSupported(
-                    "vhci-hcd kernel module not available. Install with: \
-                     sudo modprobe vhci-hcd"
-                        .into(),
-                )
-                .into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            8
-        };
-
-        Ok(Self { sysfs_path: vhci_path, num_ports })
-    }
-
-    /// Scan `sysfs/status` for the first port line that is not attached.
-    /// Returns `0` if no status file or no free port is found.
-    fn first_free_port_in_sysfs(&self) -> u32 {
-        let status_path = self.sysfs_path.join("status");
-        let status = fs::read_to_string(&status_path).unwrap_or_default();
-        for (port, line) in status.lines().enumerate() {
-            if line.contains("Port") && !line.contains("Attached") {
-                return port as u32;
+    /// Find the kernel module, loading it if necessary.
+    pub(super) fn detect() -> UsbIpResult<Self> {
+        let backend = Self { sysfs: SYSFS_PATH.into() };
+        if !backend.is_loaded() {
+            info!("loading the vhci-hcd kernel module");
+            load_module()?;
+            if !wait_until(MODULE_TIMEOUT, || backend.is_loaded()) {
+                return Err(not_supported(format!(
+                    "vhci-hcd was loaded but {SYSFS_PATH} did not appear"
+                )));
             }
         }
-        warn!("No free VHCI ports found, attempting port 0");
-        0
+        Ok(backend)
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.sysfs.join("status").exists()
+    }
+
+    /// Read all ports of all controllers.
+    fn ports(&self) -> UsbIpResult<Vec<PortStatus>> {
+        let mut ports = parse_status(&fs::read_to_string(self.sysfs.join("status"))?)?;
+        for controller in 1.. {
+            match fs::read_to_string(self.sysfs.join(format!("status.{controller}"))) {
+                Ok(text) => ports.extend(parse_status(&text)?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(ports)
+    }
+
+    /// Write one command. The kernel expects it in a single `write` call.
+    fn write(&self, file: &str, command: &str) -> io::Result<()> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(self.sysfs.join(file))?
+            .write_all(command.as_bytes())
     }
 }
 
 impl VhciBackend for LinuxVhciBackend {
-    fn create_device(
-        &self,
-        entry: &usbip_core::protocol::UsbIpDeviceEntry,
-        _descriptors: &[u8],
-    ) -> UsbIpResult<VhciDevice> {
-        let port = self.first_free_port_in_sysfs();
-        let attach_path = self.sysfs_path.join("attach");
-        let devid = port;
-        let speed = entry.speed_val();
-        let attach_str = format!("{} {} {}\n", port, devid, speed);
-        fs::write(&attach_path, attach_str)?;
+    fn attach(&self, stream: AttachStream, entry: &UsbIpDeviceEntry) -> UsbIpResult<VhciPort> {
+        let sockfd = prepare_socket(&stream)?;
+        let devid = entry.devid();
+        // The driver has no separate setting for SuperSpeedPlus, and older
+        // versions reject the value.
+        let speed = entry.speed_val().min(SPEED_SUPER);
+        let hub = match entry.speed_val() {
+            SPEED_LOW..=SPEED_HIGH => Hub::High,
+            SPEED_SUPER | SPEED_SUPER_PLUS => Hub::Super,
+            other => {
+                return Err(not_supported(format!(
+                    "the server reports an unknown speed ({other}) for {}",
+                    entry.busid_str()
+                )));
+            },
+        };
 
-        info!("VHCI: attached device {} at port {} (speed={})", entry.busid_str(), port, speed,);
-
-        Ok(VhciDevice {
-            port,
-            devid,
-            busid: entry.busid_str().to_string(),
-            vid: entry.vid(),
-            pid: entry.pid(),
-        })
+        for _ in 0..ATTACH_ATTEMPTS {
+            let Some(port) =
+                self.ports()?.into_iter().find(|p| p.hub == hub && p.state == PORT_FREE)
+            else {
+                return Err(UsbIpError::from(ErrorKind::DeviceBusy(
+                    "all virtual USB ports of this speed are in use".into(),
+                )));
+            };
+            match self.write("attach", &format!("{} {sockfd} {devid} {speed}", port.number)) {
+                Ok(()) => return Ok(VhciPort { port: port.number, devid }),
+                Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                    debug!(port = port.number, "port was taken by someone else");
+                },
+                Err(e) => return Err(explain(e, "attach")),
+            }
+        }
+        Err(UsbIpError::from(ErrorKind::DeviceBusy("no virtual USB port could be claimed".into())))
     }
 
-    fn complete_urb(
-        &self,
-        seqnum: u32,
-        devid: u32,
-        status: i32,
-        actual_length: u32,
-        data: &[u8],
-    ) -> UsbIpResult<()> {
-        let port = devid;
-        let complete_path = self.sysfs_path.join(format!("port{}/urb_complete", port));
-
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&seqnum.to_be_bytes());
-        buf.extend_from_slice(&(status as u32).to_be_bytes());
-        buf.extend_from_slice(&actual_length.to_be_bytes());
-        buf.extend_from_slice(data);
-
-        fs::write(&complete_path, &buf)?;
-        Ok(())
+    fn is_attached(&self, port: &VhciPort) -> UsbIpResult<bool> {
+        let ports = self.ports()?;
+        Ok(ports.iter().find(|p| p.number == port.port).is_some_and(|p| match p.state {
+            // Attached but not enumerated yet; the kernel shows no devid.
+            PORT_NOT_ASSIGNED => true,
+            PORT_USED => p.devid == port.devid,
+            _ => false,
+        }))
     }
 
-    fn cancel_urb(&self, seqnum: u32, devid: u32) -> UsbIpResult<()> {
-        debug!("VHCI: cancel URB seq={} dev={}", seqnum, devid);
-        let port = devid;
-        let unlink_path = self.sysfs_path.join(format!("port{}/urb_unlink", port));
-        let buf = seqnum.to_be_bytes();
-        let _ = fs::write(&unlink_path, buf);
-        Ok(())
-    }
-
-    fn remove_device(&self, port: u32) -> UsbIpResult<()> {
-        let detach_path = self.sysfs_path.join("detach");
-        let detach_str = format!("{}\n", port);
-        fs::write(&detach_path, detach_str)?;
-        info!("VHCI: detached device at port {}", port);
+    fn detach(&self, port: &VhciPort) -> UsbIpResult<()> {
+        if !self.is_attached(port)? {
+            return Ok(());
+        }
+        match self.write("detach", &port.port.to_string()) {
+            Ok(()) => {},
+            // The connection ended in the meantime.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(()),
+            Err(e) => return Err(explain(e, "detach")),
+        }
+        // The kernel tears the port down in the background.
+        if !wait_until(DETACH_TIMEOUT, || !self.is_attached(port).unwrap_or(false)) {
+            return Err(UsbIpError::from(ErrorKind::Timeout));
+        }
         Ok(())
     }
 }
+
+/// Make sure the socket is blocking and return its descriptor.
+fn prepare_socket(stream: &AttachStream) -> io::Result<RawFd> {
+    match stream {
+        AttachStream::Tcp(s) => s.set_nonblocking(false).map(|()| s.as_raw_fd()),
+        AttachStream::Unix(s) => s.set_nonblocking(false).map(|()| s.as_raw_fd()),
+    }
+}
+
+/// Which root hub of a controller a port belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hub {
+    /// USB 2.0 and slower.
+    High,
+    Super,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PortStatus {
+    hub: Hub,
+    number: u32,
+    state: u32,
+    devid: u32,
+}
+
+/// Parse a status file:
+///
+/// ```text
+/// hub port sta spd dev      sockfd local_busid
+/// hs  0000 004 000 00000000 000000 0-0
+/// ```
+fn parse_status(text: &str) -> UsbIpResult<Vec<PortStatus>> {
+    text.lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            parse_port(line)
+                .ok_or_else(|| not_supported(format!("unknown vhci-hcd status format: {line:?}")))
+        })
+        .collect()
+}
+
+fn parse_port(line: &str) -> Option<PortStatus> {
+    let mut columns = line.split_whitespace();
+    let hub = match columns.next()? {
+        "hs" => Hub::High,
+        "ss" => Hub::Super,
+        _ => return None,
+    };
+    let number = columns.next()?.parse().ok()?;
+    let state = columns.next()?.parse().ok()?;
+    let devid = u32::from_str_radix(columns.nth(1)?, 16).ok()?;
+    Some(PortStatus { hub, number, state, devid })
+}
+
+fn load_module() -> UsbIpResult<()> {
+    let mut reason = String::from("modprobe was not found");
+    // /sbin is often missing from the PATH of unprivileged users.
+    for program in ["modprobe", "/sbin/modprobe"] {
+        match Command::new(program).arg("vhci-hcd").output() {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => {
+                reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                break;
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => reason = e.to_string(),
+        }
+    }
+    Err(not_supported(format!(
+        "the vhci-hcd kernel module is not loaded and could not be loaded ({reason}). \
+         Run `sudo modprobe vhci-hcd`; on Debian and Ubuntu it may need the \
+         linux-modules-extra package"
+    )))
+}
+
+fn explain(e: io::Error, action: &str) -> UsbIpError {
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        return UsbIpError::from(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("no permission to {action} virtual USB devices; run as root"),
+        ));
+    }
+    e.into()
+}
+
+fn not_supported(message: String) -> UsbIpError {
+    UsbIpError::from(ErrorKind::NotSupported(message))
+}
+
+fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    true
+}
+
+#[cfg(test)]
+#[path = "vhci_linux_tests.rs"]
+mod tests;
