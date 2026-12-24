@@ -12,7 +12,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use usbip_client::{Client, ClientConfig, DriverStatus, ImportStatus, ImportedDevice};
 use usbip_core::address::ServerAddr;
-use usbip_core::error::UsbIpError;
+use usbip_core::error::{ErrorKind, UsbIpError};
+
+use crate::connect::computer_name;
 
 const STATUS_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -36,8 +38,13 @@ pub enum Listing {
     Loading,
     Devices {
         server: String,
-        encrypt: bool,
         devices: Vec<RemoteDeviceInfo>,
+    },
+    /// The server only serves paired computers. Holds what went wrong when
+    /// trying to pair, if that has been tried.
+    NotPaired {
+        server: String,
+        error: Option<String>,
     },
     Failed(String),
 }
@@ -150,34 +157,37 @@ impl Remote {
         });
     }
 
-    pub fn list(&self, server: String, encrypt: bool) {
-        let client = self.client.with_encryption(encrypt);
+    pub fn list(&self, server: String) {
+        let client = self.client.clone();
         let shared = self.shared.clone();
         shared.update(|s| s.listing = Listing::Loading);
         self.runtime.spawn(async move {
-            let devices = async {
+            let listing = list(&client, server).await;
+            shared.update(|s| s.listing = listing);
+        });
+    }
+
+    /// Pair with a server and list its devices.
+    pub fn pair(&self, server: String, code: String) {
+        let client = self.client.clone();
+        let shared = self.shared.clone();
+        shared.update(|s| s.listing = Listing::Loading);
+        self.runtime.spawn(async move {
+            let paired = async {
                 let addr = parse_address(&server)?;
-                client.list_remote_devices(addr).await.map_err(|e| e.kind().to_string())
+                let code = code.parse().map_err(|e: UsbIpError| e.kind().to_string())?;
+                let name = computer_name();
+                client.pair(addr, &code, &name).await.map_err(|e| e.kind().to_string())
             };
-            let listing = match devices.await {
-                Ok(devices) => Listing::Devices {
-                    devices: devices
-                        .iter()
-                        .map(|d| RemoteDeviceInfo {
-                            busid: d.busid_str().to_string(),
-                            name: format!("{:04x}:{:04x}", d.vid(), d.pid()),
-                        })
-                        .collect(),
-                    server,
-                    encrypt,
-                },
-                Err(e) => Listing::Failed(e),
+            let listing = match paired.await {
+                Ok(_) => list(&client, server).await,
+                Err(e) => Listing::NotPaired { server, error: Some(e) },
             };
             shared.update(|s| s.listing = listing);
         });
     }
 
-    pub fn connect(&mut self, key: DeviceKey, name: String, encrypt: bool) {
+    pub fn connect(&mut self, key: DeviceKey, name: String) {
         if self.tasks.get(&key).is_some_and(|task| !task.handle.is_finished()) {
             return;
         }
@@ -187,7 +197,7 @@ impl Remote {
         });
         let stop = CancellationToken::new();
         let handle = self.runtime.spawn(keep_connected(
-            self.client.with_encryption(encrypt),
+            self.client.clone(),
             key.clone(),
             stop.clone(),
             self.shared.clone(),
@@ -219,6 +229,30 @@ impl Remote {
                 let _ = task.handle.await;
             }
         });
+    }
+}
+
+async fn list(client: &Client, server: String) -> Listing {
+    let addr = match parse_address(&server) {
+        Ok(addr) => addr,
+        Err(e) => return Listing::Failed(e),
+    };
+    match client.list_remote_devices(addr).await {
+        Ok(devices) => Listing::Devices {
+            devices: devices
+                .iter()
+                .map(|d| RemoteDeviceInfo {
+                    busid: d.busid_str().to_string(),
+                    name: format!("{:04x}:{:04x}", d.vid(), d.pid()),
+                })
+                .collect(),
+            server,
+        },
+        Err(e) if matches!(e.kind(), ErrorKind::NotPaired(_)) => {
+            tracing::info!("{}", e.kind());
+            Listing::NotPaired { server, error: None }
+        },
+        Err(e) => Listing::Failed(e.kind().to_string()),
     }
 }
 

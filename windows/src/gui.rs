@@ -2,11 +2,12 @@
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use usbip_client::vhci::RELEASES_URL;
 use usbip_client::DriverStatus;
+use usbip_core::keyring::{Peer, Role, DEFAULT_CODE_LIFETIME};
 use usbip_server::ServerConfig;
 
 use crate::remote::{ConnectionState, DeviceKey, Listing, Remote, Snapshot};
@@ -56,7 +57,7 @@ struct App {
     tab: Tab,
     remote: Remote,
     server: String,
-    encrypt: bool,
+    pairing_code: String,
 
     sharing: Sharing,
     share_error: Option<String>,
@@ -64,7 +65,12 @@ struct App {
     /// VID:PID pairs ticked for sharing. The server cannot tell two identical
     /// devices apart either.
     selected: BTreeSet<(u16, u16)>,
-    require_encryption: bool,
+    allow_unpaired: bool,
+    /// The code on show, as text.
+    shown_code: Option<String>,
+    /// Computers that may use the devices, read once in a while.
+    clients: Vec<Peer>,
+    clients_read: Option<Instant>,
 }
 
 impl App {
@@ -73,12 +79,15 @@ impl App {
             tab: Tab::Use,
             remote,
             server: String::new(),
-            encrypt: false,
+            pairing_code: String::new(),
             sharing,
             share_error: None,
             local_devices: Vec::new(),
             selected: BTreeSet::new(),
-            require_encryption: false,
+            allow_unpaired: false,
+            shown_code: None,
+            clients: Vec::new(),
+            clients_read: None,
         };
         app.refresh_local();
         app
@@ -100,9 +109,7 @@ impl App {
     fn start_sharing(&mut self) {
         let config = ServerConfig {
             allowed_vid_pid: self.selected.iter().copied().collect(),
-            // The user has just chosen the devices.
-            require_confirmation: false,
-            encryption_enabled: self.require_encryption,
+            require_pairing: !self.allow_unpaired,
             ..ServerConfig::default()
         };
         self.share_error =
@@ -155,14 +162,9 @@ impl App {
                 .labelled_by(label.id);
             let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("List devices").clicked() || enter {
-                self.remote.list(self.server.clone(), self.encrypt);
+                self.remote.list(self.server.clone());
             }
         });
-        ui.checkbox(&mut self.encrypt, "Encrypt the connection (AnyPlug servers only)")
-            .on_hover_text(
-                "Traffic then passes through AnyPlug instead of going straight to the driver, \
-                 which adds a little latency. Keep AnyPlug running while it is connected.",
-            );
         self.servers(ui, snapshot);
         ui.add_space(8.0);
         self.listing(ui, snapshot);
@@ -257,7 +259,7 @@ impl App {
         for server in servers {
             if ui.link(server).clicked() {
                 self.server.clone_from(server);
-                self.remote.list(server.clone(), self.encrypt);
+                self.remote.list(server.clone());
             }
         }
     }
@@ -274,7 +276,32 @@ impl App {
             Listing::Devices { server, devices, .. } if devices.is_empty() => {
                 ui.label(format!("{server} has no device to offer."));
             },
-            Listing::Devices { server, encrypt, devices } => {
+            Listing::NotPaired { server, error } => {
+                ui.label(RichText::new("Pair this PC with the server first").strong());
+                ui.label(format!(
+                    "{server} only lets paired computers use its devices. Get a pairing code \
+                     there: with \"Pair another computer\" in AnyPlug, or with the command \
+                     \"usbip-server pair\"."
+                ));
+                ui.horizontal(|ui| {
+                    let label = ui.label("Pairing code");
+                    let input = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.pairing_code)
+                                .hint_text("7K2M-Q9XD-4HVT"),
+                        )
+                        .labelled_by(label.id);
+                    let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Pair").clicked() || enter {
+                        let code = std::mem::take(&mut self.pairing_code);
+                        self.remote.pair(server.clone(), code);
+                    }
+                });
+                if let Some(error) = error {
+                    ui.colored_label(ui.visuals().error_fg_color, capitalized(error));
+                }
+            },
+            Listing::Devices { server, devices } => {
                 ui.label(RichText::new(format!("Devices on {server}")).strong());
                 let ready = snapshot.driver == Some(DriverStatus::Ready);
                 for device in devices {
@@ -286,7 +313,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let connect = egui::Button::new("Connect");
                         if ui.add_enabled(ready && !active, connect).clicked() {
-                            self.remote.connect(key, device.name.clone(), *encrypt);
+                            self.remote.connect(key, device.name.clone());
                         }
                         ui.label(format!("{}  {}", device.name, device.busid));
                     });
@@ -298,6 +325,60 @@ impl App {
 
 // Sharing local devices.
 impl App {
+    /// The computers that may connect, while sharing.
+    fn pairing(&mut self, ui: &mut Ui) {
+        let Some(keyring) = self.sharing.keyring().cloned() else { return };
+        if self.clients_read.is_none_or(|read| read.elapsed() >= REFRESH_INTERVAL) {
+            self.clients_read = Some(Instant::now());
+            match keyring.peers(Role::Client) {
+                Ok(clients) => self.clients = clients,
+                Err(e) => self.share_error = Some(e.kind().to_string()),
+            }
+            if !keyring.is_pairing_open().unwrap_or(false) {
+                self.shown_code = None;
+            }
+        }
+        ui.add_space(8.0);
+        ui.heading("Paired computers");
+        if self.clients.is_empty() {
+            ui.weak("No other computer is paired yet.");
+        }
+        let mut revoked = None;
+        for client in &self.clients {
+            ui.horizontal(|ui| {
+                ui.label(&client.name);
+                ui.weak(client.key.fingerprint());
+                if ui.button("Remove").clicked() {
+                    revoked = Some(client.key.fingerprint());
+                }
+            });
+        }
+        if let Some(fingerprint) = revoked {
+            self.clients_read = None;
+            if let Err(e) = keyring.revoke(Role::Client, &fingerprint) {
+                self.share_error = Some(e.kind().to_string());
+            }
+        }
+        match &self.shown_code {
+            Some(code) => {
+                ui.label("Enter this code on the other computer within 5 minutes:");
+                ui.label(RichText::new(code).monospace().size(24.0));
+                if ui.button("Cancel pairing").clicked() {
+                    let _ = keyring.close_pairing();
+                    self.shown_code = None;
+                }
+            },
+            None => {
+                if ui.button("Pair another computer").clicked() {
+                    match keyring.open_pairing(DEFAULT_CODE_LIFETIME) {
+                        Ok(code) => self.shown_code = Some(code.to_string()),
+                        Err(e) => self.share_error = Some(e.kind().to_string()),
+                    }
+                }
+            },
+        }
+    }
+
     fn share_tab(&mut self, ui: &mut Ui) {
         let status = self.sharing.status();
         ui.horizontal(|ui| {
@@ -334,8 +415,15 @@ impl App {
         let editable = status.is_none();
         ui.add_enabled(
             editable,
-            egui::Checkbox::new(&mut self.require_encryption, "Only accept encrypted connections"),
+            egui::Checkbox::new(&mut self.allow_unpaired, "Let computers in without pairing"),
+        )
+        .on_hover_text(
+            "Anybody on the network can then use the shared devices, and the traffic is not \
+             encrypted. Only needed for programs that cannot pair, such as usbip on Linux.",
         );
+        if !editable {
+            self.pairing(ui);
+        }
         ui.add_space(8.0);
 
         let (ready, blocked): (Vec<_>, Vec<_>) =

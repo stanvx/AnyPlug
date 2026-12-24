@@ -1,7 +1,11 @@
 //! mDNS service advertisement and discovery for USB/IP.
 //!
 //! Publishes `_usbip._tcp.local` so clients can discover the server without
-//! knowing its IP address. The service also carries a `devices` TXT key
+//! knowing its IP address.
+//!
+//! Everybody on the network can read this. A server that only serves paired
+//! clients therefore says no more than that, in the TXT entry
+//! `pairing=required`. One that serves everybody has a `devices` TXT key
 //! listing the exportable USB devices, formatted as comma-separated
 //! `vid=0xVVVV,pid=0xPPPP,bus=B-B,n=NAME` tuples, which the Android client
 //! (`ServerDiscovery.kt::parseDevices`) reads.
@@ -53,10 +57,14 @@ impl MdnsAdvertiser {
         Ok(Self { daemon, instance, address, port })
     }
 
-    /// Advertise the server with this device list, replacing an earlier one.
-    pub fn publish(&self, devices: &[UsbIpDeviceEntry]) -> UsbIpResult<()> {
-        let encoded = encode_devices_txt(devices);
-        let mut properties = vec![("version", "1.1.1"), ("platform", std::env::consts::OS)];
+    /// Advertise the server, replacing an earlier advertisement. Without
+    /// `devices` it says that clients have to be paired.
+    pub fn publish(&self, devices: Option<&[UsbIpDeviceEntry]>) -> UsbIpResult<()> {
+        let encoded = encode_devices_txt(devices.unwrap_or_default());
+        let mut properties = vec![("version", "1.1.1")];
+        if devices.is_none() {
+            properties.push(("pairing", "required"));
+        }
         if !encoded.is_empty() {
             properties.push((DEVICES_KEY, &encoded));
         }
@@ -72,13 +80,7 @@ impl MdnsAdvertiser {
         self.daemon
             .register(service)
             .map_err(|e| ErrorKind::NotSupported(format!("mDNS register failed: {e}")))?;
-        info!(
-            "mDNS advertised: {} at {}:{} ({} devices)",
-            self.instance,
-            self.address,
-            self.port,
-            devices.len()
-        );
+        info!("mDNS advertised: {} at {}:{}", self.instance, self.address, self.port);
         Ok(())
     }
 }

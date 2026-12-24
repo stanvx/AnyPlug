@@ -2,8 +2,9 @@
 
 use anyhow::{bail, Context};
 use usbip_client::console::termination_signal;
-use usbip_client::{Client, ClientConfig};
+use usbip_client::{Client, ClientConfig, Security};
 use usbip_core::address::ServerAddr;
+use usbip_core::pairing_code::PairingCode;
 use usbip_core::protocol::UsbIpDeviceEntry;
 
 pub struct ConnectOptions {
@@ -23,7 +24,7 @@ pub async fn connect(options: ConnectOptions) -> anyhow::Result<()> {
 
     let client = Client::new(ClientConfig {
         auto_reconnect: options.reconnect,
-        encrypt: options.encrypt,
+        security: Security::from_flags(options.encrypt, false),
         ..ClientConfig::default()
     })?;
     let import = async {
@@ -56,7 +57,10 @@ pub async fn connect(options: ConnectOptions) -> anyhow::Result<()> {
 }
 
 pub async fn list(server: &str, encrypt: bool) -> anyhow::Result<()> {
-    let client = Client::new(ClientConfig { encrypt, ..ClientConfig::default() })?;
+    let client = Client::new(ClientConfig {
+        security: Security::from_flags(encrypt, false),
+        ..ClientConfig::default()
+    })?;
     let addr: ServerAddr = server.parse()?;
     let devices = client.list_remote_devices(addr.clone()).await?;
     if devices.is_empty() {
@@ -65,6 +69,20 @@ pub async fn list(server: &str, encrypt: bool) -> anyhow::Result<()> {
         print!("{}", describe(&devices));
     }
     Ok(())
+}
+
+pub async fn pair(server: &str, code: &PairingCode) -> anyhow::Result<()> {
+    let client = Client::new(ClientConfig::default())?;
+    let addr: ServerAddr = server.parse()?;
+    let paired = client.pair(addr.clone(), code, &computer_name()).await?;
+    println!("Paired with {} ({}).", paired.name, paired.key.fingerprint());
+    println!("Its devices: anyplug list {addr}");
+    Ok(())
+}
+
+/// How this computer is called in the list of a server.
+pub fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into())
 }
 
 pub async fn discover() -> anyhow::Result<Vec<ServerAddr>> {

@@ -203,6 +203,12 @@ impl Server {
         listen(&self.config.bind_address, self.config.port).await
     }
 
+    /// Who may connect. Missing only if anybody may and there is no place for
+    /// keys.
+    pub fn keyring(&self) -> Option<&Keyring> {
+        self.keyring.as_ref()
+    }
+
     /// Stop accepting clients, end all sessions and give the devices back.
     /// [`Self::run`] returns once that is done.
     pub fn shutdown(&self) {
@@ -379,7 +385,12 @@ impl Server {
     async fn advertise(&self) {
         let Some(mdns) = self.mdns.clone() else { return };
         let usb = self.usb.clone();
-        let published = spawn_blocking(move || mdns.publish(&usb.list_devices())).await;
+        let public = self.config.accepts_unpaired();
+        let published = spawn_blocking(move || {
+            let devices = public.then(|| usb.list_devices());
+            mdns.publish(devices.as_deref())
+        })
+        .await;
         if let Ok(Err(e)) = published {
             warn!("mDNS advertisement failed: {e}");
         }
