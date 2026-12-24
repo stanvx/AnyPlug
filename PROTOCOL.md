@@ -1,307 +1,224 @@
 # USB/IP Protocol
 
-Reference for this project's wire format. Based on the Linux kernel USB/IP protocol
-with encryption and compression extensions.
+The wire format AnyPlug speaks. Sections 1 to 4 are the Linux kernel's USB/IP
+protocol, version 1.1.1 (`Documentation/usb/usbip_protocol.rst`), without
+changes, so the kernel's own `usbip` tools and drivers interoperate with it.
+Section 5 is an AnyPlug extension.
 
----
+The implementation is in `shared/usbip-core`: `protocol.rs` (operations),
+`urb.rs` and `wire.rs` (URBs), `secure.rs` (encryption).
+`tests/golden_vectors.rs` pins every message to exact bytes.
 
-## 1. Transport
+## 1. Connection
 
-```
-TCP, port 3240 (IANA registered) — see [PORTS.md](docs/api/PORTS.md) for the full port model.
-All multi-byte integers: BIG-ENDIAN (network byte order)
-Exception: encapsulated USB payload is LITTLE-ENDIAN (USB native)
+TCP, port 3240. See [PORTS.md](docs/api/PORTS.md) for the other ports.
 
-Connection flow:
-  Server: LISTEN → ACCEPT
-  Client: CONNECT → send OP_REQ_DEVLIST → receive OP_REP_DEVLIST
-  Client: send OP_REQ_IMPORT → receive OP_REP_IMPORT
-  Client: URB exchange begins
-```
+A connection starts in the **operation phase**, in which the client sends one
+request:
 
-## 2. Common Header
+- `OP_REQ_DEVLIST`: the server replies and closes the connection.
+- `OP_REQ_IMPORT`: on success the connection enters the **URB phase** and stays
+  there until either side closes it. On failure the server closes it.
 
-Every USB/IP message begins with an 8-byte header:
+All integers are big-endian. The contents of USB transfers, including the
+`setup` packet, are passed through unchanged and are therefore little-endian.
 
-```
-Offset  Size  Field           Description
-──────────────────────────────────────────────────
-0x00    2     version         0x0111 (USB/IP v1.1.1)
-0x02    2     command         0x8003 = OP_REQ_DEVLIST
-                              0x0005 = OP_REP_DEVLIST
-                              0x8006 = OP_REQ_IMPORT
-                              0x0007 = OP_REP_IMPORT
-                              0x0001 = USBIP_CMD_SUBMIT (URB)
-                              0x0003 = USBIP_RET_SUBMIT (URB reply)
-                              0x0002 = USBIP_RET_UNLINK
-0x04    4     status          For replies: 0 = success
-```
+## 2. Operation phase
 
-```rust
-#[repr(C, packed)]
-pub struct UsbIpHeader {
-    pub version: u16be,
-    pub command: u16be,
-    pub status:  i32be,
-}
-```
+### 2.1 Common header (`op_common`, 8 bytes)
 
-## 3. Device Enumeration
+| Offset | Size | Field     | Value                                    |
+|--------|------|-----------|------------------------------------------|
+| 0x00   | 2    | `version` | 0x0111                                   |
+| 0x02   | 2    | `code`    | see below                                |
+| 0x04   | 4    | `status`  | 0 in requests, result code in replies    |
 
-### 3.1 OP_REQ_DEVLIST (command = 0x8003)
+| Code   | Name             |
+|--------|------------------|
+| 0x8005 | `OP_REQ_DEVLIST` |
+| 0x0005 | `OP_REP_DEVLIST` |
+| 0x8003 | `OP_REQ_IMPORT`  |
+| 0x0003 | `OP_REP_IMPORT`  |
+| 0x8F01 | `OP_REQ_SECURE` (extension, section 5) |
+| 0x0F01 | `OP_REP_SECURE` (extension, section 5) |
 
-```
-Client → Server
+| Status | Name          | Sent by the AnyPlug server when                         |
+|--------|---------------|---------------------------------------------------------|
+| 0      | `ST_OK`       | success                                                 |
+| 1      | `ST_NA`       | the server only accepts encrypted clients               |
+| 2      | `ST_DEV_BUSY` | another client or a local program uses the device       |
+| 3      | `ST_DEV_ERR`  | the device could not be opened or claimed               |
+| 4      | `ST_NODEV`    | no such device, or the allowlist hides it               |
+| 5      | `ST_ERROR`    | never                                                   |
 
-Payload: empty (just the 8-byte header)
-```
+### 2.2 Device record (312 bytes)
 
-### 3.2 OP_REP_DEVLIST (command = 0x0005)
+| Offset | Size | Field                 | Notes                                        |
+|--------|------|-----------------------|----------------------------------------------|
+| 0x000  | 256  | `path`                | sysfs path, NUL-padded                       |
+| 0x100  | 32   | `busid`               | such as `1-1.2`, NUL-padded                  |
+| 0x120  | 4    | `busnum`              |                                              |
+| 0x124  | 4    | `devnum`              |                                              |
+| 0x128  | 4    | `speed`               | 1 low, 2 full, 3 high, 5 super, 6 super-plus |
+| 0x12C  | 2    | `idVendor`            |                                              |
+| 0x12E  | 2    | `idProduct`           |                                              |
+| 0x130  | 2    | `bcdDevice`           |                                              |
+| 0x132  | 1    | `bDeviceClass`        |                                              |
+| 0x133  | 1    | `bDeviceSubClass`     |                                              |
+| 0x134  | 1    | `bDeviceProtocol`     |                                              |
+| 0x135  | 1    | `bConfigurationValue` |                                              |
+| 0x136  | 1    | `bNumConfigurations`  |                                              |
+| 0x137  | 1    | `bNumInterfaces`      |                                              |
 
-```
-Server → Client
+`speed` uses the kernel's `enum usb_device_speed`. libusb numbers the last two
+4 and 5, so its values must not be sent as they are.
 
-Payload:
-  Offset  Size  Field
-  ─────────────────────────────────
-  0x00    4     ndev (number of devices)
-  0x04    n*... device entries (see below)
+### 2.3 Messages
 
-Device entry (312 bytes each):
-  Offset  Size  Field
-  ───────────────────────────────────
-  0x00    256   path    (sysfs device path, UTF-8, null-padded)
-  0x100   32    busid   (USB bus ID, e.g., "1-1.2", null-padded)
-  0x120   4     busnum
-  0x124   4     devnum
-  0x128   4     speed   (1=low, 2=full, 3=high, 4=super, 5=super+)
-  0x12C   2     idVendor
-  0x12E   2     idProduct
-  0x130   2     bcdDevice
-  0x132   1     bDeviceClass
-  0x133   1     bDeviceSubClass
-  0x134   1     bDeviceProtocol
-  0x135   1     bConfigurationValue
-  0x136   1     bNumConfigurations
-  0x137   1     bNumInterfaces
-```
+| Message          | After the common header                                         |
+|------------------|----------------------------------------------------------------|
+| `OP_REQ_DEVLIST` | nothing                                                        |
+| `OP_REP_DEVLIST` | on status 0: device count (4 bytes), then for each device its record followed by `bNumInterfaces` interface records |
+| `OP_REQ_IMPORT`  | `busid` (32 bytes, NUL-padded)                                 |
+| `OP_REP_IMPORT`  | on status 0: one device record                                 |
 
-```rust
-#[repr(C, packed)]
-pub struct UsbIpDeviceEntry {
-    pub path:                [u8; 256],
-    pub busid:               [u8; 32],
-    pub busnum:              u32be,
-    pub devnum:              u32be,
-    pub speed:               u32be,
-    pub id_vendor:           u16be,
-    pub id_product:          u16be,
-    pub bcd_device:          u16be,
-    pub b_device_class:      u8,
-    pub b_device_sub_class:  u8,
-    pub b_device_protocol:   u8,
-    pub b_configuration_value: u8,
-    pub b_num_configurations:  u8,
-    pub b_num_interfaces:    u8,
-}
-```
+An interface record has 4 bytes: class, subclass, protocol, and a zero.
 
-## 4. Device Import
+`OP_REP_IMPORT` contains neither interface records nor descriptors. The
+importing host reads descriptors from the device with control transfers.
 
-### 4.1 OP_REQ_IMPORT (command = 0x8006)
+## 3. URB phase
 
-```
-Client → Server
+Every message starts with a 48-byte header. There is no `op_common` and no
+length prefix.
 
-Payload:
-  Offset  Size  Field
-  ──────────────────────
-  0x00    32    busid (null-padded UTF-8)
-```
+### 3.1 Common part of the header (20 bytes)
 
-### 4.2 OP_REP_IMPORT (command = 0x0007)
+| Offset | Size | Field       | Notes                                             |
+|--------|------|-------------|---------------------------------------------------|
+| 0x00   | 4    | `command`   | see below                                         |
+| 0x04   | 4    | `seqnum`    | chosen by the client; replies repeat it           |
+| 0x08   | 4    | `devid`     | `busnum << 16 \| devnum`; 0 in replies            |
+| 0x0C   | 4    | `direction` | 0 OUT, 1 IN; 0 in replies                         |
+| 0x10   | 4    | `ep`        | endpoint number 0 to 15, without the direction bit; 0 in replies |
 
-```
-Server → Client
+| Command | Name               | Direction        |
+|---------|--------------------|------------------|
+| 1       | `USBIP_CMD_SUBMIT` | client to server |
+| 2       | `USBIP_CMD_UNLINK` | client to server |
+| 3       | `USBIP_RET_SUBMIT` | server to client |
+| 4       | `USBIP_RET_UNLINK` | server to client |
 
-Success (status = 0):
-  Offset  Size  Field
-  ───────────────────────────────────
-  0x00    312   device entry (same format as OP_REP_DEVLIST)
-  (followed by full device descriptor)
+### 3.2 `USBIP_CMD_SUBMIT`
 
-Failure (status != 0):
-  Just the header with error status.
-```
+| Offset | Size | Field                    | Notes                                  |
+|--------|------|--------------------------|----------------------------------------|
+| 0x14   | 4    | `transfer_flags`         | kernel `URB_*` flags                   |
+| 0x18   | 4    | `transfer_buffer_length` |                                        |
+| 0x1C   | 4    | `start_frame`            | isochronous only                       |
+| 0x20   | 4    | `number_of_packets`      | 0 or 0xFFFFFFFF if not isochronous     |
+| 0x24   | 4    | `interval`               |                                        |
+| 0x28   | 8    | `setup`                  | setup packet, zero if not control      |
 
-After OP_REP_IMPORT success, server sends the full USB device descriptor tree:
-- Device descriptor (18 bytes)
-- Each configuration descriptor with all interface/endpoint descriptors
+Followed by `transfer_buffer_length` bytes for OUT transfers, then by
+`number_of_packets` packet descriptors for isochronous ones.
 
-```
-Payload continues after device entry:
+### 3.3 `USBIP_RET_SUBMIT`
 
-  Offset  Size  Field
-  ──────────────────────────
-  0x00    18    device_descriptor
-  0x12    9     config_descriptor
-  0x1B    9     interface_descriptor
-  0x24    7     endpoint_descriptor (IN)
-  0x2B    7     endpoint_descriptor (OUT)
-  ... more descriptors as needed
-```
+| Offset | Size | Field               | Notes                                  |
+|--------|------|---------------------|----------------------------------------|
+| 0x14   | 4    | `status`            | 0 or a negative Linux errno            |
+| 0x18   | 4    | `actual_length`     |                                        |
+| 0x1C   | 4    | `start_frame`       |                                        |
+| 0x20   | 4    | `number_of_packets` |                                        |
+| 0x24   | 4    | `error_count`       | failed isochronous packets             |
+| 0x28   | 8    | padding             |                                        |
 
-## 5. URB Exchange (Data Transfer)
+Followed by `actual_length` bytes for IN transfers, then by the packet
+descriptors for isochronous ones. The message does not say whether the transfer
+was IN or OUT: a client must remember that for each `seqnum`.
 
-### 5.1 USBIP_CMD_SUBMIT (command = 0x0001)
+### 3.4 Isochronous packet descriptor (16 bytes)
 
-```
-Client → Server
+`offset`, `length`, `actual_length`, `status`, 4 bytes each. In the data of an
+IN reply only the bytes actually received are sent, without gaps; `offset`
+says where they belong in the buffer.
 
-  Offset  Size  Field
-  ─────────────────────────────────────────
-  0x00    4     seqnum         (monotonically increasing)
-  0x04    4     devid          (assigned by client)
-  0x08    4     direction      (0 = OUT host→device, 1 = IN device→host)
-  0x0C    4     ep             (endpoint number, direction in bit 7)
-  0x10    4     transfer_flags (USB/IP flags)
-  0x14    4     transfer_buffer_length
-  0x18    4     start_frame    (isochronous only)
-  0x1C    4     number_of_packets (isochronous only)
-  0x20    4     interval       (interrupt only)
-  0x24    8     setup          (control transfer setup packet, 8 bytes)
-  ─────────────────────────────────────────
-  [if direction == OUT:]
-  0x2C    N     data           (actual USB data payload)
-```
+### 3.5 `USBIP_CMD_UNLINK` and `USBIP_RET_UNLINK`
 
-**Transfer flags (bitfield):**
-```
-Bit 0: URB_SHORT_NOT_OK     (report short reads as errors)
-Bit 1: URB_ISO_ASAP         (schedule isochronous ASAP)
-Bit 2: URB_NO_TRANSFER_DMA_MAP
-Bit 3: URB_ZERO_PACKET      (send zero-length packet at end of bulk OUT)
-Bit 4: URB_NO_INTERRUPT     (don't interrupt on completion)
-Bit 5: URB_FREE_BUFFER
-Bit 6: URB_DIR_IN           (data direction: 0=OUT, 1=IN)
-Bit 7: URB_DIR_OUT
-```
+`CMD_UNLINK` has the `seqnum` of the URB to cancel at offset 0x14,
+`RET_UNLINK` a `status` at the same place. Both are padded to 48 bytes. The
+`seqnum` in the common part is that of the unlink itself.
 
-```rust
-#[repr(C, packed)]
-pub struct UsbIpCmdSubmit {
-    pub seqnum:                 u32be,
-    pub devid:                  u32be,
-    pub direction:              u32be,
-    pub ep:                     u32be,
-    pub transfer_flags:         u32be,
-    pub transfer_buffer_length: u32be,
-    pub start_frame:            u32be,
-    pub number_of_packets:      u32be,
-    pub interval:               u32be,
-    pub setup:                  [u8; 8],
-    // variable-length data follows
-}
-```
+- If the URB was cancelled, the server sends only `RET_UNLINK` with status
+  -104 (`-ECONNRESET`), and no `RET_SUBMIT`.
+- If the URB finished first, the server sends its `RET_SUBMIT` and **then**
+  `RET_UNLINK` with status 0. The Linux client drops the connection if they
+  arrive the other way round.
 
-### 5.2 USBIP_RET_SUBMIT (command = 0x0003)
+### 3.6 Status values
+
+| Status | Errno         | Meaning                                    |
+|--------|---------------|--------------------------------------------|
+| 0      |               | success                                    |
+| -2     | `ENOENT`      | no such endpoint                           |
+| -12    | `ENOMEM`      | too much data in flight                    |
+| -19    | `ENODEV`      | device is gone; the session ends           |
+| -22    | `EINVAL`      | malformed request                          |
+| -32    | `EPIPE`       | endpoint stalled                           |
+| -71    | `EPROTO`      | bus error                                  |
+| -75    | `EOVERFLOW`   | device sent more than was asked for        |
+| -104   | `ECONNRESET`  | cancelled                                  |
+| -108   | `ESHUTDOWN`   | session is being closed                    |
+| -121   | `EREMOTEIO`   | short read with `URB_SHORT_NOT_OK`         |
+
+## 4. Server behaviour
+
+- URBs are submitted to the device as they arrive and complete in any order. An
+  idle endpoint does not hold up the others, and there is no timeout: a pending
+  IN transfer waits for data, an unlink, or the end of the connection.
+- These control requests are carried out through the operating system, so that
+  it stays in step with the device: `SET_CONFIGURATION`, `SET_INTERFACE`, and
+  `CLEAR_FEATURE(ENDPOINT_HALT)`. `SET_ADDRESS` succeeds without effect.
+- Limits: 16 MiB per transfer and 1024 isochronous packets, beyond which the
+  connection is closed; 64 MiB and 4096 URBs in flight per client, beyond which
+  URBs fail with `-ENOMEM`.
+- When a connection ends, all URBs are cancelled, the interfaces released, and
+  the original drivers reattached before the device can be imported again.
+
+## 5. Encryption (AnyPlug extension)
+
+The kernel's `usbip` tool does not support this. A client that wants encryption
+starts the connection with it, before any other request:
 
 ```
-Server → Client
-
-  Offset  Size  Field
-  ─────────────────────────────────────────
-  0x00    4     seqnum         (echoes CMD_SUBMIT seqnum)
-  0x04    4     devid
-  0x08    4     direction
-  0x0C    4     ep
-  0x10    4     status         (URB completion status, 0 = success)
-  0x14    4     actual_length  (bytes transferred, or error code)
-  0x18    4     start_frame    (isochronous only)
-  0x1C    4     number_of_packets
-  0x20    4     error_count
-  0x24    8     setup          (echoed)
-  ─────────────────────────────────────────
-  [if direction == IN and status == 0:]
-  0x2C    N     data           (received USB data payload)
+client -> server   op_common(OP_REQ_SECURE)            X25519 public key (32)
+server -> client   op_common(OP_REP_SECURE, status 0)  X25519 public key (32)
 ```
 
-### 5.3 USBIP_RET_UNLINK (command = 0x0002)
+Everything after that, in both directions, is sent as records:
 
 ```
-Server → Client (asynchronous — server cancels an in-flight URB)
-
-  Offset  Size  Field
-  ─────────────────────
-  0x00    4     seqnum
-  0x04    4     devid
-  0x08    4     status
+length (4)   ciphertext (length - 16)   tag (16)
 ```
 
-## 6. Encryption Extension (non-standard)
+`length` counts the ciphertext and the tag. The plaintext of all records, put
+together, is the ordinary protocol of sections 2 to 4; records need not align
+with messages. A record holds at most 64 KiB of plaintext.
 
-When encryption is enabled, after the initial TCP handshake:
+- **Keys**: ephemeral X25519, then HKDF-SHA256 over the shared secret and both
+  public keys. Each direction has its own AES-256-GCM key.
+- **Nonces**: a 64-bit counter per direction, starting at zero and never sent.
+  Neither key is ever used twice with the same nonce, and replayed, reordered
+  or missing records fail authentication.
+- The length field is authenticated as associated data.
 
-```
-Client                                    Server
-  │                                         │
-  │  ECDH key exchange (X25519)             │
-  │────────────────────────────────────────►│
-  │                                         │
-  │                  ECDH response           │
-  │◄────────────────────────────────────────│
-  │                                         │
-  │  HKDF-SHA256 → AES-256-GCM session key │
-  │                                         │
-  │  All subsequent USB/IP messages:        │
-  │  [4-byte ciphertext length][ciphertext] │
-  │  Each message has unique 96-bit nonce   │
-  │  (initialized from session key + seq)   │
-  │                                         │
-```
+A server started with `--encrypt` refuses unencrypted requests with status 1.
+Without it, clients may still choose encryption.
 
-## 7. Compression Extension (optional)
+**The key exchange is not authenticated.** It protects against eavesdropping,
+but an attacker who can modify traffic can sit in the middle unnoticed. Device
+pairing, which would close this gap, does not exist yet. On untrusted networks
+use a VPN or a similar authenticated channel.
 
-For bulk endpoints on slow links:
-
-```
-After encryption (if enabled):
-
-  [1 byte: algorithm] [4 bytes: uncompressed_len] [compressed payload]
-
-  0x00 = no compression
-  0x01 = LZ4
-  0x02 = Zstandard
-
-  Compression is per-URB, not per-stream.
-  Only applied when compressed_size < uncompressed_size - threshold (64 bytes).
-```
-
-## 8. Error Codes
-
-```
-USBIP status codes (in OP_REP_* status field):
-  0x00000000  SUCCESS
-  0x00000001  ST_NA       (device not available)
-  0x00000002  ST_DEV_BUSY (device already exported to another client)
-  0x00000003  ST_DEV_ERR  (device error)
-  0x00000004  ST_NODEV    (no such device)
-  0x00000005  ST_ERROR    (generic error)
-
-URB status codes (in USBIP_RET_SUBMIT.status):
-  Standard USB error codes (from linux/usb.h):
-  0       -EPROTO    (protocol error)
-  -2      -ENOENT    (no such file)
-  -5      -EIO       (I/O error)
-  -11     -EAGAIN    (try again)
-  -18     -EXDEV     (cross-device link)
-  -19     -ENODEV    (no such device)
-  -22     -EINVAL    (invalid argument)
-  -32     -EPIPE     (broken pipe / STALL)
-  -62     -ETIME     (timer expired)
-  -63     -ENOSR     (out of streams resources)
-  -71     -EPROTO    (protocol error)
-  -75     -EOVERFLOW (value too large)
-  -84     -EILSEQ    (illegal byte sequence)
-  -108    -ESHUTDOWN (cannot send after transport endpoint shutdown)
-```
+Compression is not implemented.
