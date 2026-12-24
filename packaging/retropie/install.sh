@@ -139,6 +139,11 @@ Restart=always
 RestartSec=5
 User=pi
 Group=pi
+# Identity key and paired computers, in /var/lib/anyplug
+# Pair as the same user: sudo -u pi ANYPLUG_STATE_DIR=/var/lib/anyplug usbip-server pair
+StateDirectory=anyplug
+StateDirectoryMode=0700
+Environment=ANYPLUG_STATE_DIR=/var/lib/anyplug
 
 # Security hardening
 NoNewPrivileges=true

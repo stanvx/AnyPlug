@@ -27,15 +27,14 @@ pub struct Cli {
 
     /// Bind to the IP address of the named network interface (e.g. `en0`).
     /// If set, the interface is resolved to a single IPv4 address at
-    /// startup and used for both the USB/IP wire port (3240) and the
-    /// REST API port (3241). Falls back to `--bind` if the interface
-    /// cannot be resolved (e.g. interface is down).
+    /// startup. Falls back to `--bind` if the interface cannot be resolved
+    /// (e.g. interface is down).
     #[arg(long, value_name = "IFACE")]
     pub bind_iface: Option<String>,
 
     /// Listen only on this machine's Tailscale address, so that nobody outside
-    /// the tailnet can connect. Fails if Tailscale is not connected. Applies
-    /// to all ports
+    /// the tailnet can connect. Fails if Tailscale is not connected. Clients
+    /// still have to be paired
     #[arg(long, conflicts_with_all = ["bind", "bind_iface"])]
     pub tailscale: bool,
 
@@ -316,9 +315,7 @@ async fn run() -> UsbIpResult<()> {
         tracing::warn!("--no-confirm is deprecated, use --allow-unpaired");
     }
 
-    // Resolve --bind-iface (if set) to a single IP. The same address
-    // drives both the USB/IP wire port and the REST API port, so the
-    // operator only names the interface once.
+    // Resolve --bind-iface (if set) to a single IP.
     let bind_address = if cli.tailscale {
         // No fallback: listening elsewhere would expose the devices.
         tailscale::own_address().await?.to_string()

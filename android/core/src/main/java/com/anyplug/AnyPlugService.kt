@@ -404,7 +404,7 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
     /** Remember a server that worked, so the next launch can offer it at once. */
     private fun rememberServer(host: String, wirePort: Int) {
         serviceScope.launch {
-            val endpoint = RestProbe.probe(host, API_PORT)
+            val endpoint = RestProbe.probe(host, API_PORT)?.copy(wirePort = wirePort)
                 ?: ServerEndpoint(host = host, apiPort = API_PORT, wirePort = wirePort)
             serverDiscovery?.saveLastKnown(endpoint)
         }

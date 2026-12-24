@@ -9,6 +9,8 @@ set -euo pipefail
 PORT="${CONFIG_PORT:-3240}"
 METRICS_PORT="${CONFIG_METRICS_PORT:-0}"
 ENCRYPTION="${CONFIG_ENCRYPTION:-false}"
+ALLOW_UNPAIRED="${CONFIG_ALLOW_UNPAIRED:-false}"
+SHOW_PAIRING_CODE="${CONFIG_SHOW_PAIRING_CODE:-false}"
 ALLOWLIST="${CONFIG_ALLOWLIST:-[]}"
 
 # --- Parse /data/options.json if it exists (HA add-on standard) ---
@@ -16,13 +18,21 @@ if [[ -f /data/options.json ]]; then
     PORT="$(jq -r '.port // 3240' /data/options.json)"
     METRICS_PORT="$(jq -r '.metrics_port // 0' /data/options.json)"
     ENCRYPTION="$(jq -r '.encryption // false' /data/options.json)"
+    ALLOW_UNPAIRED="$(jq -r '.allow_unpaired // false' /data/options.json)"
+    SHOW_PAIRING_CODE="$(jq -r '.show_pairing_code // false' /data/options.json)"
     ALLOWLIST="$(jq -r '.allowlist // [] | join(" ")' /data/options.json)"
 fi
 
 # --- Build argument list ---
 ARGS=("--port" "${PORT}")
 
-# Encryption
+# The identity key and the paired clients survive updates only in /data.
+export ANYPLUG_STATE_DIR=/data/anyplug
+
+# Access
+if [[ "${ALLOW_UNPAIRED}" == "true" ]]; then
+    ARGS+=("--allow-unpaired")
+fi
 if [[ "${ENCRYPTION}" == "true" ]]; then
     ARGS+=("--encrypt")
 fi
@@ -43,6 +53,11 @@ if [[ "${METRICS_PORT}" -gt 0 ]]; then
     echo "[ANYPLUG] Starting server without metrics endpoint. Set metrics_port: 0 to silence this warning." >&2
     # When the binary supports it:
     # ARGS+=("--api-port" "${METRICS_PORT}")
+fi
+
+# --- Show a pairing code in the log ---
+if [[ "${SHOW_PAIRING_CODE}" == "true" ]]; then
+    (sleep 2; exec /usr/local/bin/usbip-server pair --minutes 10) &
 fi
 
 # --- Start the server ---

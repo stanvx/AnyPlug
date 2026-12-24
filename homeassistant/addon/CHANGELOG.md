@@ -5,6 +5,13 @@ All notable changes to the AnyPlug Home Assistant add-on are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Only paired computers may use the devices. The log shows a pairing code after
+  a start; `allow_unpaired` restores the old behaviour.
+
 ## [0.1.0] — 2026-06-14
 
 ### Added

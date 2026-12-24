@@ -226,6 +226,10 @@ ExecStart=${binary_path} --config ${CONFIG_DIR}/${service_name}.conf
 Restart=always
 RestartSec=5
 User=root
+# Identity key and paired computers, in /var/lib/anyplug
+StateDirectory=anyplug
+StateDirectoryMode=0700
+Environment=ANYPLUG_STATE_DIR=/var/lib/anyplug
 
 # Security hardening
 NoNewPrivileges=true

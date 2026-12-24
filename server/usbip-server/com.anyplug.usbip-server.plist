@@ -29,8 +29,9 @@
         <string>0.0.0.0</string>
         <string>--port</string>
         <string>3240</string>
-        <!-- Uncomment to enable encryption:
-        <string>--encrypt</string>
+        <!-- Only paired clients are served (sudo usbip-server pair).
+             Uncomment to serve anybody who can reach the port:
+        <string>--allow-unpaired</string>
         -->
         <!-- Uncomment to allow only specific devices:
         <string>--allow</string>

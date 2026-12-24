@@ -53,5 +53,10 @@ ReadWritePaths=/etc/usbip-client
 RuntimeDirectory=usbip-client
 RuntimeDirectoryMode=0755
 
+# Identity key and paired servers, in /var/lib/anyplug. Pair as root:
+#   sudo usbip-client pair <server>
+StateDirectory=anyplug
+StateDirectoryMode=0700
+
 [Install]
 WantedBy=multi-user.target

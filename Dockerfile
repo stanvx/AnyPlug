@@ -15,7 +15,11 @@ FROM alpine:3.22
 COPY --from=builder /app/target/release/usbip-server /usr/local/bin/usbip-server
 # Fail the build, not the deployment, if the binary cannot start here.
 RUN usbip-server --help > /dev/null
+# The identity key, the paired clients and the API token. Keep it in a volume,
+# or every new container has to be paired again.
+ENV ANYPLUG_STATE_DIR=/var/lib/anyplug
+VOLUME /var/lib/anyplug
 EXPOSE 3240/tcp
 ENTRYPOINT ["usbip-server"]
-# Nobody can answer a confirmation prompt in a container.
-CMD ["--bind", "0.0.0.0", "--port", "3240", "--no-confirm"]
+# Only paired clients are served: docker exec CONTAINER usbip-server pair
+CMD ["--bind", "0.0.0.0", "--port", "3240"]
