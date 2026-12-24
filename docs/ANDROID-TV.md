@@ -84,6 +84,17 @@ Export a locally-connected racing wheel to the network.
 
 The app starts a foreground service (`AnyPlugService`) with persistent notification "AnyPlug — Server running". Server begins mDNS advertisement (`_usbip._tcp.local.`) and listens on TCP 3240.
 
+Only paired computers can use the device, over an encrypted connection. To pair one:
+
+1. In the app, go to "Paired Computers" and press "Show code".
+2. On the computer, run `usbip-client pair <TV_IP> <CODE>`, or enter the code in its AnyPlug app. The code works once, for five minutes.
+
+Afterwards the computer connects without a code. "Remove" disconnects it and takes the permission away.
+
+Programs that cannot pair, such as the kernel's own `usbip` tool, need "Allow computers that are not paired". It is off by default. While it is on, anyone who can reach the TV over the network can use the shared device, without a password and without encryption. While it is off, the mDNS advertisement says only that pairing is required, not which device is shared.
+
+The keys are stored in the private storage of the app and are not part of backups. Uninstalling the app or clearing its data removes all pairings.
+
 The server holds a `PARTIAL_WAKE_LOCK` to keep CPU active even with screen off. This increases power consumption.
 
 ---
@@ -93,9 +104,11 @@ The server holds a `PARTIAL_WAKE_LOCK` to keep CPU active even with screen off. 
 Import a remote device to your Android TV.
 
 1. Ensure a USB/IP server is running on the network.
-2. Open "AnyPlug TV" app, navigate to Client tab.
-3. Select discovered server or enter manual address.
-4. Select device, press "Connect".
+2. Open "AnyPlug TV" app and scroll down to the client section. It only offers connections if the TV is rooted.
+3. If the server only serves paired devices, which is the default: run `usbip-server pair` there, and enter its address and the code under "Pair With a Server". That is needed once.
+4. Select a discovered server or enter its address, press "Show devices", and pick the device.
+
+The connection to a paired server is encrypted. The app never falls back to an unprotected connection at an address where it has met a paired server.
 
 The foreground service starts. Connectivity via TCP 3240. If the TV is **rooted**: VHCI attaches the device as full USB (includes force feedback). This needs a kernel that includes `vhci-hcd` and is experimental. If **not rooted**, the TV can share devices but cannot use remote ones.
 
@@ -106,7 +119,6 @@ The foreground service starts. Connectivity via TCP 3240. If the TV is **rooted*
 | Button | Action |
 |--------|--------|
 | Up/Down | Navigate list items |
-| Left/Right | Switch tabs (Server/Client) |
 | Center/OK | Select focused item or button |
 | Back | Go back / disconnect |
 | Home | Return to home (service continues) |
@@ -167,6 +179,8 @@ adb shell dmesg | grep -i usb
 
 ### Cannot Connect to Server
 
+"This server only accepts paired devices" means that the TV has to be paired with it first, see [TV Client Mode](#tv-client-mode). A computer that is refused by the TV has to be paired with the TV, see [TV Server Mode](#tv-server-mode).
+
 ```bash
 adb shell ping <SERVER_IP>
 adb shell nc -zv <SERVER_IP> 3240
@@ -194,7 +208,7 @@ adb shell zcat /proc/config.gz | grep USBIP_VUDC
 See [BUILDING.md](BUILDING.md) for detailed instructions.
 
 ```bash
-cd /home/localadmin/anyplug/android
+cd android
 ./gradlew :tv:assembleRelease
 # Output: android/tv/build/outputs/apk/release/anyplug-tv-release.apk
 ```
@@ -214,6 +228,7 @@ cd /home/localadmin/anyplug/android
 ## References
 
 - `android/tv/src/main/java/com/anyplug/tv/TvMainActivity.kt` — TV UI entry point
-- `android/app/src/main/java/com/anyplug/AnyPlugService.kt` — Foreground service
-- `android/app/src/main/java/com/anyplug/client/UsbIpClient.kt` — Client protocol implementation
-- `android/app/src/main/java/com/anyplug/server/UsbIpServer.kt` — Server protocol implementation
+- `android/core/src/main/java/com/anyplug/AnyPlugService.kt` — Foreground service
+- `android/core/src/main/java/com/anyplug/client/UsbIpClient.kt` — Client for rooted devices
+- `android/core/src/main/java/com/anyplug/server/UsbIpServer.kt` — Server
+- `android/core/src/main/java/com/anyplug/pairing/` — Pairing and encryption

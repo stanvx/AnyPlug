@@ -25,6 +25,12 @@ object UsbIpWire {
     const val OP_REQ_DEVLIST = 0x8005
     const val OP_REP_DEVLIST = 0x0005
 
+    // AnyPlug's extension, see PROTOCOL.md, section 5.
+    const val OP_REQ_SESSION = 0x8F02
+    const val OP_REP_SESSION = 0x0F02
+    const val OP_REQ_PAIR = 0x8F03
+    const val OP_REP_PAIR = 0x0F03
+
     // Operation status values, from usbip-utils `usbip_common.h`.
     const val ST_OK = 0
     const val ST_NA = 1
@@ -67,6 +73,8 @@ object UsbIpWire {
     const val BUSID_SIZE = 32
     const val PATH_SIZE = 256
     const val DEVICE_RECORD_SIZE = 312
+    const val INTERFACE_RECORD_SIZE = 4
+    const val MAX_DEVICES = 256
     const val HEADER_SIZE = 48
     const val ISO_DESCRIPTOR_SIZE = 16
 
@@ -178,6 +186,17 @@ object UsbIpWire {
             }
         }
         return buf.array()
+    }
+
+    /** Read what follows the header of a device list reply. */
+    fun readDeviceList(input: InputStream): List<DeviceRecord> {
+        val count = wrap(readExactly(input, 4), 4).int
+        if (count !in 0..MAX_DEVICES) throw UsbIpProtocolException("bad device count $count")
+        return List(count) {
+            decodeDeviceRecord(readExactly(input, DEVICE_RECORD_SIZE)).also { record ->
+                readExactly(input, INTERFACE_RECORD_SIZE * record.numInterfaces)
+            }
+        }
     }
 
     /** A successful import reply. The device record is the last thing sent; no descriptors. */

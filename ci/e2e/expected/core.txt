@@ -13,4 +13,5 @@ gadget_unplugged_while_attached
 paired_import
 paired_mass_storage
 paired_plaintext_import
+virtual_gamepad
 hid_latency

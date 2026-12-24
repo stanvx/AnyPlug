@@ -17,6 +17,7 @@ GADGET=/config/usb_gadget/e2e
 HID_ID=1d6b:0104
 STORAGE_ID=0525:a4a5
 ACM_ID=0525:a4a7
+GAMEPAD_ID=1209:0001
 STORAGE_IMG=/tmp/lun0.img
 
 fail() {

@@ -6,10 +6,11 @@
 
 use std::sync::LazyLock;
 
+#[cfg(feature = "desktop")]
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Router};
-use prometheus::{
-    register_int_counter, register_int_gauge, Encoder, IntCounter, IntGauge, TextEncoder,
-};
+use prometheus::{register_int_counter, register_int_gauge, IntCounter, IntGauge};
+#[cfg(feature = "desktop")]
+use prometheus::{Encoder, TextEncoder};
 
 // ── Metric definitions (lazily registered once) ─────────────────────
 
@@ -50,15 +51,18 @@ pub static ENCRYPTION_ENABLED: LazyLock<IntGauge> = LazyLock::new(|| {
 
 /// Shared state for the metrics endpoint (empty, but kept for
 /// future extensibility and consistency with other handlers).
+#[cfg(feature = "desktop")]
 #[derive(Clone, Default)]
 pub struct MetricsState;
 
 /// Build a router serving the `/metrics` endpoint on a standalone port.
+#[cfg(feature = "desktop")]
 pub fn build_metrics_router() -> Router {
     Router::new().route("/metrics", get(metrics_handler)).with_state(MetricsState)
 }
 
 /// `GET /metrics` — Prometheus text-format metrics.
+#[cfg(feature = "desktop")]
 async fn metrics_handler(State(_state): State<MetricsState>) -> impl IntoResponse {
     let metric_families = prometheus::gather();
     let encoder = TextEncoder::new();

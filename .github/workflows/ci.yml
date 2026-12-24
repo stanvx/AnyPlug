@@ -40,6 +40,14 @@ jobs:
       - name: clippy
         if: success() || failure()
         run: cargo clippy --locked --workspace --exclude anyplug --all-targets -- -D warnings
+      # The iOS app uses the server library without libusb.
+      - name: Library and bindings of the iOS app
+        if: success() || failure()
+        run: |
+          cargo clippy --locked -p usbip-server --no-default-features --lib -- -D warnings
+          cargo fmt --manifest-path ios/rust/Cargo.toml --all -- --check
+          cargo clippy --locked --manifest-path ios/rust/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path ios/rust/Cargo.toml
 
   test:
     name: Rust ${{ matrix.name }}
@@ -136,8 +144,8 @@ jobs:
         if: success() || failure()
         run: python3 ci/check-docs.py target/debug
 
-  # Does nothing until ios/ exists. XcodeGen makes the project from
-  # ios/project.yml, and the project is expected to build its Rust library.
+  # XcodeGen makes the project from ios/project.yml, and the project builds its
+  # Rust library with ios/build-rust.sh.
   ios:
     name: iOS app
     runs-on: macos-latest
@@ -146,25 +154,14 @@ jobs:
       IOS_SCHEME: AnyPlug
     steps:
       - uses: actions/checkout@v4
-      - name: Look for the app
-        id: app
-        run: |
-          if [[ -f ios/project.yml ]] || compgen -G 'ios/*.xcodeproj' > /dev/null; then
-            echo "exists=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "::notice::ios/ has no project yet"
-          fi
-      - if: steps.app.outputs.exists == 'true'
-        run: |
+      - run: |
           ci/setup-rust.sh
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
       - name: Generate the Xcode project
-        if: steps.app.outputs.exists == 'true' && hashFiles('ios/project.yml') != ''
         run: |
           brew install --quiet xcodegen
           cd ios && xcodegen generate
       - name: Build for the simulator
-        if: steps.app.outputs.exists == 'true'
         run: |
           project="$(compgen -G 'ios/*.xcodeproj' | head -n 1)"
           xcodebuild -project "${project}" -scheme "${IOS_SCHEME}" -configuration Debug \

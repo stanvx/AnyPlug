@@ -48,5 +48,5 @@ the code exists, but nobody has seen it work on the real thing.
 - Signed Windows and macOS programs, store listings, distribution packages
 - A ready-made system image for the Raspberry Pi
 
-Not planned, because the systems do not allow it: sharing USB devices from an
-iPhone or iPad, and using remote devices on Android without root.
+Not planned, because the systems do not allow it: sharing USB devices other
+than game controllers from an iPhone or iPad, and using remote devices on Android without root.

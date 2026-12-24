@@ -258,9 +258,9 @@ Android 9 or newer, Android TV 8 or newer. Get `anyplug-app-release.apk` or
 - **Using** a remote device needs root and a kernel with `vhci-hcd`, which few
   devices have. Android offers no other way.
 
-The app cannot pair yet. As a client it needs a server with `--allow-unpaired`,
-and as a server it lets everybody on the network use the device. Use it only in
-a network where you trust everybody.
+Pair before the first connection: the app shows a pairing code for sharing, and
+asks for the code of the server for using a remote device. Leave "Allow computers
+that are not paired" off, or everybody on the network can use the device.
 
 ---
 

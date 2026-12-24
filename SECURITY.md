@@ -95,8 +95,9 @@ providers that bypass the consent dialog; persisting or caching
 device permission grants in a way that survives an uninstall or
 profile change; and calling `UsbManager.openDevice` from a
 non-foreground context (e.g. a background service) without
-re-checking the permission. Known limit: the app cannot pair yet, so while
-it shares a device, everybody on the network can use it.
+re-checking the permission. While "Allow
+computers that are not paired" is on, everybody on the network can use a shared
+device; it is off by default.
 
 ### Rust code
 

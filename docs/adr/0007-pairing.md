@@ -39,8 +39,8 @@ client of the kernel cannot authenticate at all.
 
 ## Consequences
 
-- Stock clients, the Android app and older AnyPlug versions need
-  `--allow-unpaired` until they can pair.
+- Stock clients and older AnyPlug versions cannot pair, and need
+  `--allow-unpaired`.
 - Encrypted sessions go through a relay process on the client, at the cost given
   in [PERFORMANCE.md](../PERFORMANCE.md#encryption).
 - `snow` has no formal audit, and the state files protect the keys only as well

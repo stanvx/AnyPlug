@@ -10,7 +10,9 @@ use std::sync::Arc;
 use usbip_core::error::{UsbIpError, UsbIpResult};
 use usbip_core::protocol::{ExportedDevice, UsbIpDeviceEntry, U16BE, U32BE};
 use usbip_core::urb::{CmdSubmit, IsoPacket, ESHUTDOWN};
-use usbip_core::{ErrorKind, UsbErrorCode};
+use usbip_core::ErrorKind;
+#[cfg(feature = "desktop")]
+use usbip_core::UsbErrorCode;
 
 use crate::hotplug::HotplugSource;
 
@@ -111,6 +113,7 @@ impl Drop for Completion {
     }
 }
 
+#[cfg(feature = "desktop")]
 /// Map a libusb (rusb) error onto the platform-neutral [`UsbErrorCode`].
 pub(crate) fn usb_error_code(e: rusb::Error) -> UsbErrorCode {
     match e {
@@ -131,12 +134,13 @@ pub(crate) fn usb_error_code(e: rusb::Error) -> UsbErrorCode {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "desktop", any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn is_root() -> bool {
     // SAFETY: takes no arguments and cannot fail.
     unsafe { libc::geteuid() == 0 }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn map_usb_err(e: rusb::Error) -> UsbIpError {
     UsbIpError::from(usb_error_code(e))
 }

@@ -10,6 +10,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import com.anyplug.WakeLockManager
+import com.anyplug.pairing.ClientAccess
 import com.anyplug.protocol.UsbIpWire
 import com.anyplug.usbManager
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,7 @@ import java.net.Socket
 class UsbIpServer(
     private val context: Context,
     private val deviceFilter: UsbDeviceFilter,
+    private val access: ClientAccess,
     private val wakeLockManager: WakeLockManager? = null,
     private val port: Int = DEFAULT_PORT,
 ) {
@@ -47,7 +49,7 @@ class UsbIpServer(
         val device = findDevice(usbManager)
         val backend = openBackend(usbManager, device)
         try {
-            val listener = UsbIpListener(port, backend, backend::describe, hooks())
+            val listener = UsbIpListener(port, backend, backend::describe, access, hooks())
             val live = synchronized(lock) {
                 if (!stopped) this@UsbIpServer.listener = listener
                 !stopped
@@ -69,6 +71,11 @@ class UsbIpServer(
             listener
         }
         current?.close()
+    }
+
+    /** Disconnect everybody whom [access] does not allow any more. */
+    fun endDisallowed() {
+        synchronized(lock) { listener }?.endDisallowed()
     }
 
     private fun findDevice(manager: UsbManager): UsbDevice =

@@ -8,8 +8,8 @@ import java.io.OutputStream
 /**
  * Ask a USB/IP server for [busId] on a fresh connection.
  *
- * Reads exactly the reply and nothing beyond it, because the kernel takes
- * over the socket from there.
+ * Reads exactly the reply and nothing beyond it, because without encryption the
+ * kernel takes over the socket from there.
  */
 fun importRemoteDevice(
     input: InputStream,
@@ -25,7 +25,8 @@ fun importRemoteDevice(
     when (reply.status) {
         UsbIpWire.ST_OK -> Unit
         UsbIpWire.ST_DEV_BUSY -> throw IOException("USB device $busId is in use by another computer.")
-        UsbIpWire.ST_NODEV, UsbIpWire.ST_NA ->
+        UsbIpWire.ST_NA -> throw IOException(ServerLink.PAIR_FIRST)
+        UsbIpWire.ST_NODEV ->
             throw IOException("The server is not sharing a USB device with bus ID $busId.")
         else -> throw IOException("The server refused USB device $busId (status ${reply.status}).")
     }

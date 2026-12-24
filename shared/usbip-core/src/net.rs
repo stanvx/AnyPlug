@@ -80,13 +80,41 @@ fn set_low_latency(socket: &SockRef<'_>, enable: bool) {
         let tos = if enable { TOS_LOW_LATENCY } else { 0 };
         // An IPv6 socket may carry an IPv4 connection, so set both.
         let v4 = socket.set_tos_v4(tos);
-        let v6 = socket.set_tclass_v6(tos);
+        let v6 = set_traffic_class(socket, tos);
         optional("IP_TOS", v4.or(v6));
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     optional("SO_PRIORITY", socket.set_priority(if enable { PRIORITY_INTERACTIVE } else { 0 }));
     #[cfg(not(unix))]
     let _ = (socket, enable);
+}
+
+#[cfg(all(unix, not(target_os = "ios")))]
+fn set_traffic_class(socket: &SockRef<'_>, class: u32) -> io::Result<()> {
+    socket.set_tclass_v6(class)
+}
+
+/// `socket2` leaves this option out on iOS, which has it nevertheless.
+#[cfg(target_os = "ios")]
+fn set_traffic_class(socket: &SockRef<'_>, class: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let class = class as libc::c_int;
+    // SAFETY: the descriptor is open, and the pointer and size are those of
+    // `class`.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_TCLASS,
+            (&raw const class).cast(),
+            size_of_val(&class) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// These settings help where they are available and are never required.

@@ -81,7 +81,7 @@ may be intercepting the connection.
 volume. Pair again.
 
 The `usbip` tool of Linux only says `Request Failed`. It cannot pair and needs a
-server with `--allow-unpaired`; so does the Android app.
+server with `--allow-unpaired`.
 
 ## Connecting fails
 

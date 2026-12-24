@@ -7,80 +7,73 @@ import android.os.Build
 import android.util.Log
 
 /**
- * mDNS advertiser for the Android USB/IP server.
- *
- * Uses Android's native [NsdManager] to advertise `_usbip._tcp`
- * with device metadata in TXT records, allowing Android TV, Windows,
- * Linux, and other AnyPlug clients on the LAN to auto-discover this server.
+ * Advertises the shared device on the local network with Android's own mDNS
+ * service, so that other computers find it. [AdvertisedService] says what they
+ * can read.
  */
-class ServerAdvertiser(private val context: Context) {
+class ServerAdvertiser(context: Context) {
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
-    private var registrationListener: NsdManager.RegistrationListener? = null
-    @Volatile
-    private var isRegistered = false
+    private var listener: NsdManager.RegistrationListener? = null
 
-    fun register(deviceName: String, vid: Int, pid: Int, busId: String, port: Int = 3240) {
-        if (isRegistered || nsdManager == null) return
-
-        val hexVid = String.format("%04x", vid)
-        val hexPid = String.format("%04x", pid)
-        val sanitizedName = deviceName.replace(":", " ").replace(",", " ").trim()
-
-        val serviceInfo = NsdServiceInfo().apply {
+    /** Replaces an earlier advertisement. */
+    @Synchronized
+    fun register(
+        deviceName: String,
+        vid: Int,
+        pid: Int,
+        busId: String,
+        allowUnpaired: Boolean,
+        port: Int = 3240,
+    ) {
+        unregister()
+        val service = NsdServiceInfo().apply {
             serviceName = "AnyPlug-${Build.MODEL.take(16).trim()}"
-            serviceType = "_usbip._tcp"
+            serviceType = AdvertisedService.TYPE
             setPort(port)
-            setAttribute("devices", "$hexVid:$hexPid:$busId:$sanitizedName")
-            setAttribute("vid", hexVid)
-            setAttribute("pid", hexPid)
-            setAttribute("bus", busId)
-            setAttribute("name", sanitizedName)
-            setAttribute("version", "1.1.1")
-            setAttribute("platform", "Android")
+            AdvertisedService.txtRecord(allowUnpaired, deviceName, vid, pid, busId)
+                .forEach { (key, value) -> setAttribute(key, value) }
         }
-
-        val listener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(info: NsdServiceInfo) {
-                Log.i(TAG, "mDNS service registered: ${info.serviceName}")
-                isRegistered = true
-            }
-
-            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
-                Log.e(TAG, "mDNS registration failed: errorCode=$errorCode")
-                isRegistered = false
-            }
-
-            override fun onServiceUnregistered(info: NsdServiceInfo) {
-                Log.i(TAG, "mDNS service unregistered: ${info.serviceName}")
-                isRegistered = false
-            }
-
-            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {
-                Log.e(TAG, "mDNS unregistration failed: errorCode=$errorCode")
-            }
-        }
-
-        registrationListener = listener
+        val registration = LoggingListener()
         try {
-            nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+            nsdManager?.registerService(service, NsdManager.PROTOCOL_DNS_SD, registration)
+            listener = registration
         } catch (e: Exception) {
+            // Clients can still connect by address.
             Log.e(TAG, "Failed to register mDNS service with NsdManager", e)
         }
     }
 
+    @Synchronized
     fun unregister() {
-        val listener = registrationListener ?: return
+        val current = listener ?: return
+        listener = null
         try {
-            nsdManager?.unregisterService(listener)
+            nsdManager?.unregisterService(current)
         } catch (e: Exception) {
+            // Among others if the registration has failed.
             Log.w(TAG, "Failed to unregister mDNS service", e)
-        } finally {
-            registrationListener = null
-            isRegistered = false
         }
     }
 
-    companion object {
-        private const val TAG = "ServerAdvertiser"
+    private class LoggingListener : NsdManager.RegistrationListener {
+        override fun onServiceRegistered(info: NsdServiceInfo) {
+            Log.i(TAG, "mDNS service registered: ${info.serviceName}")
+        }
+
+        override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+            Log.e(TAG, "mDNS registration failed: errorCode=$errorCode")
+        }
+
+        override fun onServiceUnregistered(info: NsdServiceInfo) {
+            Log.i(TAG, "mDNS service unregistered: ${info.serviceName}")
+        }
+
+        override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+            Log.e(TAG, "mDNS unregistration failed: errorCode=$errorCode")
+        }
+    }
+
+    private companion object {
+        const val TAG = "ServerAdvertiser"
     }
 }

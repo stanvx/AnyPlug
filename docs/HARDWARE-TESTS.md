@@ -103,9 +103,10 @@ else that is needed. File it as an
 ## Android
 
 13. **Phone as server.** Plug the controller into the phone with an OTG adapter,
-    open AnyPlug and share it. On Linux, without pairing (the app cannot pair yet):
+    open AnyPlug, share it and tap to show a pairing code. On Linux:
 
     ```bash
+    sudo usbip-client pair PHONE CODE
     sudo usbip-client list PHONE
     sudo usbip-client connect PHONE BUS-ID
     ```

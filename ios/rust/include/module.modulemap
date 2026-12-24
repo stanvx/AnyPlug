@@ -1,0 +1,4 @@
+module AnyPlugCore {
+    header "anyplug.h"
+    export *
+}

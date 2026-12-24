@@ -220,7 +220,7 @@ class TvLeanbackScreenTest {
             )
         }
         composeTestRule.onNodeWithText("Manual Connection").assertExists()
-        composeTestRule.onNodeWithText("Connect").assertExists()
+        composeTestRule.onNodeWithText("Show devices").assertExists()
     }
 
     @Test

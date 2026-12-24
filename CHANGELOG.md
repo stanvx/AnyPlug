@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking: only paired clients may list or import devices.** Pair once with
   `usbip-server pair` and `usbip-client pair HOST CODE`, or in the Windows app.
-  Paired sessions are authenticated and encrypted. The kernel's `usbip` tool, the
-  Android app and older versions need a server with `--allow-unpaired`.
+  Paired sessions are authenticated and encrypted. The kernel's `usbip` tool
+  and older versions need a server with `--allow-unpaired`.
 - **Breaking: the wire format is that of the Linux kernel.** AnyPlug works with
   Linux's `usbip` and `usbipd` now, and no longer with AnyPlug up to v0.5.1.
   Update both sides.
@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An iPhone and iPad app that shares game controllers as a virtual gamepad, not
+  yet built or tested. See [docs/IOS.md](docs/IOS.md).
+- Pairing in the Android phone and TV apps.
 - `usbip-server clients`, `revoke` and `token`; `usbip-client servers` and
   `unpair`.
 - `--allow-plaintext` and `--plaintext`: authenticated but unencrypted import for
