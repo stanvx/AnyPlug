@@ -24,11 +24,11 @@ use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
 
 use usbip_core::error::{ErrorKind, UsbErrorCode, UsbIpError, UsbIpResult};
-use usbip_core::net::configure_tcp;
+use usbip_core::net::{clear_low_latency, configure_tcp};
 use usbip_core::protocol::{
-    encode_devlist_reply, encode_import_reply, parse_busid_field, OpCommon, UsbIpDeviceEntry,
-    BUSID_SIZE, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST, OP_REQ_IMPORT, OP_REQ_SECURE,
-    STATUS_ST_DEV_BUSY, STATUS_ST_DEV_ERR, STATUS_ST_NA, STATUS_ST_NODEV,
+    encode_devlist_reply, encode_import_reply, parse_busid_field, ExportedDevice, OpCommon,
+    UsbIpDeviceEntry, BUSID_SIZE, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST, OP_REQ_IMPORT,
+    OP_REQ_SECURE, STATUS_ST_DEV_BUSY, STATUS_ST_DEV_ERR, STATUS_ST_NA, STATUS_ST_NODEV,
 };
 use usbip_core::secure::{server_handshake, WireReader, WireWriter};
 use usbip_core::USBIP_VERSION;
@@ -51,6 +51,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once; further ones wait in the listen backlog.
 const MAX_CONNECTIONS: usize = 256;
+const CLASS_MASS_STORAGE: u8 = 0x08;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -445,10 +446,10 @@ impl Connection {
     ) -> UsbIpResult<()>
     where
         R: AsyncRead + Unpin,
-        W: AsyncWrite + WireSink + Unpin,
+        W: AsyncWrite + WireSink + AsRef<TcpStream> + Unpin,
     {
         let cancel = self.shutdown.child_token();
-        let (export, entry) = match self.open_export(busid, peer, cancel.clone()).await {
+        let (export, device) = match self.open_export(busid, peer, cancel.clone()).await {
             Ok(opened) => opened,
             Err((status, e)) => {
                 warn!(%busid, status, "import refused: {e}");
@@ -456,11 +457,15 @@ impl Connection {
                 return writer.write_all(reply.as_bytes()).await;
             },
         };
+        if device.interfaces.iter().any(|i| i.class == CLASS_MASS_STORAGE) {
+            // Bulk data does not belong in the voice queue of a Wi-Fi network.
+            clear_low_latency(writer.get_ref().as_ref());
+        }
         info!(%busid, encrypted = writer.is_encrypted(), "device imported");
 
         let bandwidth =
             self.config.per_client_bandwidth.unwrap_or(self.config.max_bandwidth).into_bucket();
-        let result = match writer.write_all(&encode_import_reply(&entry)).await {
+        let result = match writer.write_all(&encode_import_reply(&device.entry)).await {
             Ok(()) => session::run(reader, writer, export.usb.clone(), cancel, bandwidth).await,
             Err(e) => Err(e),
         };
@@ -481,19 +486,19 @@ impl Connection {
         busid: &str,
         peer: SocketAddr,
         cancel: CancellationToken,
-    ) -> Result<(ActiveExport, UsbIpDeviceEntry), (u32, UsbIpError)> {
+    ) -> Result<(ActiveExport, ExportedDevice), (u32, UsbIpError)> {
         let usb = self.usb.clone();
         let exports = self.exports.clone();
         let busid = busid.to_string();
         blocking(move || {
-            let entry = usb.get_device_entry(&busid).ok_or_else(|| {
+            let device = usb.find(&busid).ok_or_else(|| {
                 (STATUS_ST_NODEV, UsbIpError::from(ErrorKind::DeviceNotFound(busid.clone())))
             })?;
-            let guard = exports.reserve(peer, entry.clone(), cancel).ok_or_else(|| {
+            let guard = exports.reserve(peer, device.entry.clone(), cancel).ok_or_else(|| {
                 (STATUS_ST_DEV_BUSY, UsbIpError::from(ErrorKind::DeviceBusy(busid.clone())))
             })?;
             let session = usb.open(&busid).map_err(|e| (import_status(&e), e))?;
-            Ok((ActiveExport { usb: session, _guard: guard }, entry))
+            Ok((ActiveExport { usb: session, _guard: guard }, device))
         })
         .await
         .unwrap_or_else(|e| Err((STATUS_ST_DEV_ERR, e)))

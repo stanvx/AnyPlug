@@ -53,7 +53,12 @@ impl UsbDeviceManager {
     /// Look up an exportable device. A device hidden by the allowlist is
     /// reported the same way as one that does not exist.
     pub fn get_device_entry(&self, busid: &str) -> Option<UsbIpDeviceEntry> {
-        self.list_devices().into_iter().find(|d| d.busid_str() == busid)
+        self.find(busid).map(|d| d.entry)
+    }
+
+    /// Like [`Self::get_device_entry`], with the interface records.
+    pub fn find(&self, busid: &str) -> Option<ExportedDevice> {
+        self.exportable().into_iter().find(|d| d.entry.busid_str() == busid)
     }
 
     /// Open a device that [`Self::get_device_entry`] returned.

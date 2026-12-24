@@ -134,6 +134,9 @@ impl ErrorKind {
                 | std::io::ErrorKind::ConnectionRefused
                 | std::io::ErrorKind::ConnectionAborted
                 | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NetworkDown
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
                 | std::io::ErrorKind::UnexpectedEof => ErrorCategory::Transient,
                 _ => ErrorCategory::Permanent,
             },
@@ -250,19 +253,7 @@ impl From<ErrorKind> for UsbIpError {
 
 impl From<std::io::Error> for UsbIpError {
     fn from(e: std::io::Error) -> Self {
-        let category = match e.kind() {
-            std::io::ErrorKind::WouldBlock
-            | std::io::ErrorKind::TimedOut
-            | std::io::ErrorKind::Interrupted
-            | std::io::ErrorKind::NotConnected
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::UnexpectedEof => ErrorCategory::Transient,
-            _ => ErrorCategory::Permanent,
-        };
-        Self::new(ErrorKind::Io(e), category)
+        ErrorKind::Io(e).into()
     }
 }
 

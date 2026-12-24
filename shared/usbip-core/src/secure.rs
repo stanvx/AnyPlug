@@ -350,6 +350,14 @@ impl<W> WireWriter<W> {
         matches!(self, Self::Secure(_))
     }
 
+    /// The socket or other writer underneath.
+    pub fn get_ref(&self) -> &W {
+        match self {
+            Self::Plain(inner) => inner,
+            Self::Secure(writer) => &writer.inner,
+        }
+    }
+
     /// Take the writer apart, for callers that write to the socket themselves.
     pub fn into_parts(self) -> (WireEncoder, W) {
         match self {
