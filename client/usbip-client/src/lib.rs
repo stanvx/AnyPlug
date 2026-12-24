@@ -11,4 +11,4 @@ pub mod vhci;
 pub use client::{Client, ClientConfig};
 pub use imported::{ImportStatus, ImportedDevice};
 pub use reconnect::{decide_reconnect, ReconnectConfig, ReconnectDecision, ReconnectState};
-pub use vhci::{AttachStream, VhciBackend, VhciPort};
+pub use vhci::{AttachStream, DriverStatus, RemoteDevice, VhciBackend, VhciPort};
