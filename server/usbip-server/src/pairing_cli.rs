@@ -30,7 +30,6 @@ pub async fn pair(keyring: &Keyring, lifetime: Duration) -> UsbIpResult<()> {
     println!("Enter it on the other computer within {minutes} min:");
     println!("  Linux:    sudo usbip-client pair {server} {code}");
     println!("  Windows:  anyplug pair-with {server} {code}, or \"Pair\" in the window");
-    println!("  Android:  \"Pair\" in the app");
     if !keyring.state().server_is_running() {
         println!();
         println!("Warning: no running server uses {}.", keyring.state().path().display());

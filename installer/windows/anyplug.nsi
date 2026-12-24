@@ -9,10 +9,13 @@
 !define PRODUCT_PUBLISHER "AnyPlug Contributors"
 !define PRODUCT_WEB_SITE "https://github.com/stanvx/AnyPlug"
 
-; Path to the cross-compiled binary, relative to the repo root.
-; Override on the makensis command line with -DREPO_ROOT_OVERRIDE="<path>"
-!ifndef REPO_ROOT_OVERRIDE
-  !define REPO_ROOT_OVERRIDE "..\.."
+; Both can be set on the makensis command line with -DNAME=value. Relative paths
+; start at this file.
+!ifndef EXE_DIR
+  !define EXE_DIR "..\..\target\x86_64-pc-windows-gnu\release"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "AnyPlug-${PRODUCT_VERSION}-setup.exe"
 !endif
 
 SetCompressor lzma
@@ -21,12 +24,13 @@ SetCompressor lzma
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "x64.nsh"
+!include "LogicLib.nsh"
 
 ; ----------------------------------------
 ; Installer attributes
 ; ----------------------------------------
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
-OutFile "AnyPlug-${PRODUCT_VERSION}-setup.exe"
+OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\${PRODUCT_NAME}"
 InstallDirRegKey HKLM "Software\${PRODUCT_NAME}" ""
 RequestExecutionLevel admin
@@ -77,7 +81,17 @@ Section "AnyPlug (required)" SecMain
   SetOutPath "$INSTDIR"
 
   ; Main binary
-  File "${REPO_ROOT_OVERRIDE}\target\x86_64-pc-windows-gnu\release\anyplug.exe"
+  ; An update: a running service keeps the file open. Its keys are not touched.
+  nsExec::Exec 'sc stop AnyPlug'
+  Pop $R0
+  ${If} $R0 == 0
+    Sleep 5000 ; sessions get a few seconds to end
+  ${EndIf}
+  File "${EXE_DIR}\anyplug.exe"
+  ${If} $R0 == 0
+    nsExec::Exec 'sc start AnyPlug'
+    Pop $R1
+  ${EndIf}
 
   ; Service helper - install/remove scripts. The service name must match
   ; windows/src/service.rs. Add --allow VID:PID to share only some devices.

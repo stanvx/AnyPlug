@@ -101,6 +101,76 @@ jobs:
             "${{ matrix.qemu }}" "target/${{ matrix.target }}/release/${name}" --help
           done
 
+  # The tests above build the macOS client for one architecture. This adds the
+  # other one, which no test machine has, and the files around it.
+  macos:
+    name: macOS packages
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci/setup-rust.sh clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Type-check client and server for both architectures
+        env:
+          PKG_CONFIG_LIBDIR: /nonexistent # the bundled libusb, as in a release
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup target add "${target}"
+            cargo clippy --locked --target "${target}" -p usbip-client -p usbip-server -- -D warnings
+          done
+      - name: Property lists
+        run: plutil -lint macos/*.plist macos/client.entitlements
+
+  installer:
+    name: Linux installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci/setup-rust.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p usbip-server -p usbip-client
+      - run: sudo ci/test-installer.sh target/debug
+      - name: Commands and links in the documentation
+        if: success() || failure()
+        run: python3 ci/check-docs.py target/debug
+
+  # Does nothing until ios/ exists. XcodeGen makes the project from
+  # ios/project.yml, and the project is expected to build its Rust library.
+  ios:
+    name: iOS app
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      IOS_SCHEME: AnyPlug
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for the app
+        id: app
+        run: |
+          if [[ -f ios/project.yml ]] || compgen -G 'ios/*.xcodeproj' > /dev/null; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::ios/ has no project yet"
+          fi
+      - if: steps.app.outputs.exists == 'true'
+        run: |
+          ci/setup-rust.sh
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Generate the Xcode project
+        if: steps.app.outputs.exists == 'true' && hashFiles('ios/project.yml') != ''
+        run: |
+          brew install --quiet xcodegen
+          cd ios && xcodegen generate
+      - name: Build for the simulator
+        if: steps.app.outputs.exists == 'true'
+        run: |
+          project="$(compgen -G 'ios/*.xcodeproj' | head -n 1)"
+          xcodebuild -project "${project}" -scheme "${IOS_SCHEME}" -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build
+
   web:
     name: Web console
     runs-on: ubuntu-24.04
@@ -137,7 +207,7 @@ jobs:
           echo "${RUNNER_TEMP}/lint/bin" >> "${GITHUB_PATH}"
       - name: shellcheck
         run: |
-          shellcheck -x ci/*.sh ci/e2e/*.sh
+          shellcheck -x ci/*.sh ci/e2e/*.sh packaging/install.sh homeassistant/addon/run.sh
           shellcheck -s dash ci/e2e/init
       - name: actionlint
         run: actionlint

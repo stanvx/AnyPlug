@@ -21,6 +21,7 @@ ASSETS=(
     usbip-server-universal-macos.tar.gz
     usbip-server-x86_64-windows.zip
     anyplug-x86_64-windows.zip
+    anyplug-x86_64-windows-setup.exe
     anyplug-app-release.apk
     anyplug-tv-release.apk
 )

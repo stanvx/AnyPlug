@@ -295,7 +295,7 @@ fn add_pairing_hint(e: UsbIpError, addr: &ServerAddr) -> UsbIpError {
     };
     ErrorKind::NotPaired(format!(
         "{message}. Pair first with \"{command} {addr} CODE\"; the other computer shows the code \
-         with \"sudo usbip-server pair\" or in its app.{own_keys}"
+         with \"sudo usbip-server pair\" or \"Pair\" in the Windows app.{own_keys}"
     ))
     .into()
 }

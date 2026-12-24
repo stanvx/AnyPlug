@@ -60,7 +60,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             gcc-mingw-w64-x86-64 \
-            libusb-1.0-0-dev \
             nsis
 
       - name: Cache Rust build artifacts
