@@ -1,9 +1,15 @@
-target/
+**/target/
+**/node_modules/
 .git/
 .github/
+.claude/
 android/
+ci/
+homeassistant/
+installer/
+packaging/
+web/
 *.md
-!README.md
 docker-compose.yml
 Dockerfile
 .dockerignore

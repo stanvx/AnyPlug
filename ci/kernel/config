@@ -1,75 +1,108 @@
-# Minimal kernel config fragment for USB/IP CI smoke tests
-# All USB gadget and dummy HCD options compiled in (=y, not =m)
-# so no modprobe is needed at runtime.
+# Kernel configuration fragment for the USB/IP end-to-end test VM.
+#
+# This is a list of REQUIREMENTS, not of wishes: ci/build-kernel.sh runs
+# `make olddefconfig` on it and then fails if any line below did not survive
+# into the final .config. Everything is built in (=y); the VM has no modules.
 
-# Dummy HCD — emulates a USB host controller in software
-CONFIG_USB_DUMMY_HCD=y
+# ---- Platform -------------------------------------------------------------
+CONFIG_64BIT=y
+CONFIG_SMP=y
+CONFIG_HYPERVISOR_GUEST=y
+CONFIG_PARAVIRT=y
+CONFIG_KVM_GUEST=y
+CONFIG_ACPI=y
+CONFIG_PCI=y
+CONFIG_PRINTK=y
+CONFIG_BUG=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_KALLSYMS=y
 
-# USB Gadget support — core framework
-CONFIG_USB_GADGET=y
-CONFIG_USB_LIBCOMPOSITE=y
+# dummy_hcd completes transfers from a timer and vhci/stub work happens in
+# kernel threads, so a 1000 Hz tick keeps latency numbers meaningful.
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_NO_HZ_IDLE=y
+CONFIG_HZ_1000=y
+CONFIG_PREEMPT=y
 
-# ConfigFS-based gadget creation
-CONFIG_USB_CONFIGFS=y
-CONFIG_USB_CONFIGFS_F_HID=y
-CONFIG_USB_CONFIGFS_F_ACM=y
-CONFIG_USB_CONFIGFS_F_MASS_STORAGE=y
-CONFIG_USB_CONFIGFS_F_SERIAL=y
+# ---- What the binaries under test need ------------------------------------
+CONFIG_MULTIUSER=y
+CONFIG_POSIX_TIMERS=y
+CONFIG_FUTEX=y
+CONFIG_EPOLL=y
+CONFIG_EVENTFD=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_AIO=y
+CONFIG_IO_URING=y
+CONFIG_ADVISE_SYSCALLS=y
+CONFIG_MEMBARRIER=y
+CONFIG_FILE_LOCKING=y
+CONFIG_INOTIFY_USER=y
+CONFIG_SHMEM=y
+CONFIG_NET=y
+CONFIG_UNIX=y
+CONFIG_INET=y
+CONFIG_PACKET=y
+CONFIG_PROC_FS=y
+CONFIG_PROC_SYSCTL=y
+CONFIG_SYSFS=y
+CONFIG_CONFIGFS_FS=y
+CONFIG_DEVTMPFS=y
+CONFIG_TMPFS=y
 
-# USB function drivers (built-in, not modules)
-CONFIG_USB_U_SERIAL=y
-CONFIG_USB_F_ACM=y
-CONFIG_USB_F_MASS_STORAGE=y
-CONFIG_USB_F_HID=y
-
-# Minimal serial/tty support for initramfs console
+# ---- Console and host file sharing ----------------------------------------
 CONFIG_TTY=y
+CONFIG_UNIX98_PTYS=y
 CONFIG_SERIAL_8250=y
 CONFIG_SERIAL_8250_CONSOLE=y
-CONFIG_SERIAL_8250_NR_UARTS=4
-CONFIG_SERIAL_EARLYCON=y
-
-# Minimal block/virtio for rootfs and 9p sharing
-CONFIG_VIRTIO=y
+CONFIG_VIRTIO_MENU=y
 CONFIG_VIRTIO_PCI=y
-CONFIG_VIRTIO_CONSOLE=y
-CONFIG_VIRTIO_BLK=y
-CONFIG_VIRTIO_9P=y
+CONFIG_NETWORK_FILESYSTEMS=y
 CONFIG_NET_9P=y
 CONFIG_NET_9P_VIRTIO=y
 CONFIG_9P_FS=y
-CONFIG_9P_FS_POSIX_ACL=y
 
-# Required kernel features for boot
-CONFIG_EMBEDDED=y
-CONFIG_EXPERT=y
+# ---- USB device side: gadgets on a software host controller ----------------
+CONFIG_USB_SUPPORT=y
+CONFIG_USB=y
+CONFIG_USB_ANNOUNCE_NEW_DEVICES=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_DUMMY_HCD=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_F_HID=y
+CONFIG_USB_CONFIGFS_MASS_STORAGE=y
+CONFIG_USB_CONFIGFS_ACM=y
 
-# PCI support (QEMU default)
-CONFIG_PCI=y
-CONFIG_PCIEPORTBUS=y
+# ---- USB/IP: vhci for the importing side, usbip-host for the stock server ---
+CONFIG_USBIP_CORE=y
+CONFIG_USBIP_VHCI_HCD=y
+CONFIG_USBIP_HOST=y
 
-# Proc/sysfs/devtmpfs
-CONFIG_PROC_FS=y
-CONFIG_SYSFS=y
-CONFIG_DEVTMPFS=y
-CONFIG_DEVTMPFS_MOUNT=y
-
-# Power-off support
-CONFIG_PM=y
-CONFIG_PM_SLEEP=y
-
-# HID support (needed for gadget HID function)
+# ---- Drivers that use the imported devices ---------------------------------
+CONFIG_INPUT=y
+CONFIG_INPUT_EVDEV=y
+CONFIG_HID_SUPPORT=y
 CONFIG_HID=y
+CONFIG_HIDRAW=y
+CONFIG_HID_GENERIC=y
 CONFIG_USB_HID=y
-
-# Block layer for storage gadget tests
 CONFIG_BLOCK=y
+CONFIG_SCSI=y
+CONFIG_BLK_DEV_SD=y
+CONFIG_USB_STORAGE=y
+CONFIG_EXT2_FS=y
+CONFIG_USB_ACM=y
 
-# tmpfs for initramfs
-CONFIG_TMPFS=y
-CONFIG_TMPFS_POSIX_ACL=y
-
-# Misc
-CONFIG_PRINTK=y
-CONFIG_EARLY_PRINTK=y
-CONFIG_EARLY_PRINTK_DBGP=y
+# ---- Turn silent misbehaviour into a visible report -------------------------
+CONFIG_DEBUG_KERNEL=y
+CONFIG_PANIC_ON_OOPS=y
+CONFIG_SOFTLOCKUP_DETECTOR=y
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=30
+CONFIG_WQ_WATCHDOG=y
+CONFIG_DEBUG_ATOMIC_SLEEP=y
+CONFIG_DEBUG_LIST=y
+CONFIG_SLUB_DEBUG=y
