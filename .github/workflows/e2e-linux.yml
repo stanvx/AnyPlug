@@ -1,13 +1,14 @@
-# E2E Linux: QEMU-based USB gadget conformance tests
+# End-to-end proof that USB passthrough works.
 #
-# Builds a minimal Linux kernel, boots it in QEMU with a BusyBox initramfs,
-# runs three USB gadget tests (HID, mass-storage, CDC-ACM) through the
-# usbip-server and usbip-client binaries, and collects structured JSON results.
+# A Linux VM under KVM creates USB gadgets, exports them with usbip-server,
+# imports them with usbip-client through vhci_hcd, and moves data through the
+# imported copy. Two suites, two separate checks:
+#   core     AnyPlug server and AnyPlug client, including failure handling
+#   interop  each AnyPlug side against the reference usbip/usbipd tools
 #
-# Triggers:
-#   - Push to main
-#   - Pull requests touching relevant paths
-# ────────────────────────────────────────────────────────────────────────────
+# The tests are in ci/e2e/. Every listed test must report a pass, the VM must
+# shut down by itself and the kernel log must be clean; see
+# ci/e2e/verify_results.py. Nothing in this file may use continue-on-error.
 
 name: E2E Linux
 
@@ -17,188 +18,149 @@ on:
   pull_request:
     paths:
       - 'ci/**'
-      - 'shared/usbip-core/**'
+      - 'shared/**'
       - 'server/**'
       - 'client/**'
       - '.github/workflows/e2e-linux.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
-jobs:
-  e2e:
-    name: E2E Tests (QEMU)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+defaults:
+  run:
+    shell: bash
 
+jobs:
+  build:
+    name: Build test VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-
-      - name: Install system dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            qemu-system-x86-64 \
-            bc flex bison \
-            libelf-dev libssl-dev \
-            build-essential \
-            musl-tools linux-libc-dev
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential flex bison bc xz-utils libelf-dev libssl-dev \
+            autoconf automake libtool pkg-config libudev-dev \
+            busybox-static cpio e2fsprogs file
 
-      # libusb1-sys 0.7.0 vendored build includes <linux/magic.h> and
-      # <linux/types.h>, which the musl libc header set does not provide.
-      # Copy the host kernel's UAPI headers into the musl sysroot so
-      # the musl-gcc compile can find them.
-      - name: Patch musl sysroot with kernel UAPI headers
-        run: |
-          MUSL_INC="$(dirname $(which musl-gcc))/../include/x86_64-linux-musl"
-          if [ -d /usr/include/linux ] && [ -d "$MUSL_INC" ]; then
-            sudo cp -r /usr/include/linux "$MUSL_INC/"
-            sudo cp -r /usr/include/asm-generic "$MUSL_INC/" 2>/dev/null || true
-            # Also copy arch-specific asm/ headers (needed by linux/types.h)
-            for asm_dir in /usr/include/x86_64-linux-gnu/asm /usr/include/asm; do
-              if [ -d "$asm_dir" ]; then
-                sudo cp -r "$asm_dir" "$MUSL_INC/"
-                echo "Copied $asm_dir -> $MUSL_INC/"
-                break
-              fi
-            done
-            echo "Patched musl sysroot at $MUSL_INC with kernel UAPI headers"
-          else
-            echo "::warning::musl sysroot not found at $MUSL_INC — libusb1-sys build may fail"
-          fi
-
-      - name: Cache kernel bzImage
-        id: cache-kernel
-        uses: actions/cache@v4
+      # The key covers every input of the kernel and of the reference tools:
+      # version, configuration and build script. No restore-keys on purpose:
+      # an almost matching kernel is a wrong kernel.
+      - name: Restore kernel and reference usbip tools
+        id: kernel
+        uses: actions/cache/restore@v4
         with:
-          path: ci/kernel/bzImage
-          key: kernel-${{ hashFiles('ci/kernel/config') }}
+          path: |
+            ci/kernel/out/bzImage
+            ci/kernel/out/usbip
+            ci/kernel/out/usbipd
+            ci/kernel/out/config.final
+            ci/kernel/out/stamp
+          key: e2e-kernel-ubuntu-24.04-${{ hashFiles('ci/kernel/version', 'ci/kernel/config', 'ci/build-kernel.sh') }}
 
-      - name: Build kernel
-        if: steps.cache-kernel.outputs.cache-hit != 'true'
-        run: bash ci/build-kernel.sh
-        env:
-          CI: "true"
+      - name: Build kernel and reference usbip tools
+        run: ci/build-kernel.sh
+
+      # Saved at once, so that a later failure does not cost a kernel build.
+      - name: Save kernel and reference usbip tools
+        if: steps.kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ci/kernel/out/bzImage
+            ci/kernel/out/usbip
+            ci/kernel/out/usbipd
+            ci/kernel/out/config.final
+            ci/kernel/out/stamp
+          key: ${{ steps.kernel.outputs.cache-primary-key }}
+
+      - name: Install Rust
+        run: ci/setup-rust.sh
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: static-x86_64
+
+      - name: Build static binaries
+        run: |
+          ci/setup-zigbuild.sh
+          export PATH="${RUNNER_TEMP}/zigbuild/bin:${PATH}"
+          ci/build-static.sh x86_64-unknown-linux-musl
 
       - name: Build initramfs
-        run: bash ci/build-initramfs.sh
+        run: |
+          BUSYBOX=/bin/busybox \
+            ci/build-initramfs.sh \
+            target/x86_64-unknown-linux-musl/release/usbip-server \
+            target/x86_64-unknown-linux-musl/release/usbip-client
+
+      - name: Upload VM image
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-vm
+          path: |
+            ci/kernel/out/bzImage
+            ci/kernel/out/initramfs.cpio.gz
+            ci/kernel/out/config.final
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: E2E ${{ matrix.suite }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, interop]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          ls -l /dev/kvm
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86
+
+      - name: Download VM image
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-vm
+          path: ci/kernel/out
+
+      # Prints the serial log and the verdict, and writes the step summary.
+      - name: Run suite ${{ matrix.suite }}
+        run: ci/boot-qemu.sh "${{ matrix.suite }}"
         env:
-          CI: "true"
+          REQUIRE_KVM: "1"
+          QEMU_TIMEOUT: "600"
 
-      - name: Cross-compile binaries
-        run: |
-          cargo build --release --target x86_64-unknown-linux-musl \
-            -p usbip-server -p usbip-client
-          mkdir -p ci/test_binaries
-          cp target/x86_64-unknown-linux-musl/release/usbip-server ci/test_binaries/
-          cp target/x86_64-unknown-linux-musl/release/usbip-client ci/test_binaries/
-          cp ci/e2e-test.sh ci/test_binaries/
-
-      - name: Run E2E tests
-        id: e2e
-        continue-on-error: true
-        run: bash ci/boot-qemu.sh --e2e
-        env:
-          CI: "true"
-
-      - name: Collect test results and generate step summary
-        if: always()
-        run: |
-          {
-            echo "## USB Device Conformance Results"
-            echo ""
-
-            if [ -f ci/test_binaries/results.jsonl ]; then
-              echo "| Test | Status | Duration | Detail |"
-              echo "|------|--------|----------|--------|"
-              while IFS= read -r line; do
-                test_name=$(echo "$line" | jq -r '.test // empty')
-                status=$(echo "$line" | jq -r '.status // "unknown"')
-                duration=$(echo "$line" | jq -r '.duration_ms // 0')
-                detail=$(echo "$line" | jq -r '.detail // ""')
-                if [ "$status" = "pass" ]; then
-                  icon="PASS"
-                elif [ "$status" = "fail" ]; then
-                  icon="FAIL"
-                else
-                  icon="SKIP"
-                fi
-                echo "| $test_name | $icon | ${duration}ms | ${detail} |"
-              done < ci/test_binaries/results.jsonl
-            else
-              echo "No structured test results found (results.jsonl missing)."
-              echo ""
-              echo "### Failure diagnostics"
-              if [ -f ci/kernel/qemu-serial.log ]; then
-                echo '```'
-                tail -50 ci/kernel/qemu-serial.log
-                echo '```'
-              else
-                echo "No QEMU serial log either — QEMU may not have started."
-              fi
-            fi
-          } >> $GITHUB_STEP_SUMMARY
-
-      - name: Early failure diagnostics
-        if: steps.e2e.outcome == 'failure'
-        run: |
-          {
-            echo "### E2E Test Failure Diagnostics"
-            echo ""
-            # Determine failure stage from serial log markers
-            if [ -f ci/kernel/qemu-serial.log ]; then
-              if grep -q "Kernel panic" ci/kernel/qemu-serial.log; then
-                echo "**Kernel panic** — the kernel crashed during boot."
-              elif grep -q "Kernel alive" ci/kernel/qemu-serial.log 2>/dev/null; then
-                :  # not a marker we use
-              elif grep -q "Missing" ci/kernel/qemu-serial.log; then
-                echo "**Setup failure** — test binaries or modules missing."
-              fi
-
-              # Check if QEMU booted at all
-              if grep -q "CI Initramfs Booting" ci/kernel/qemu-serial.log; then
-                echo "- QEMU booted initramfs successfully."
-              elif [ -s ci/kernel/qemu-serial.log ]; then
-                echo "- **QEMU boot failed** — initramfs did not start."
-                echo ""
-                echo '```'
-                tail -30 ci/kernel/qemu-serial.log
-                echo '```'
-              else
-                echo "- **QEMU boot failed** — serial log is empty (VM may have hung or timed out)."
-              fi
-
-              # Check for specific test markers
-              if grep -q "GADGET_BIND_FAILED" ci/kernel/qemu-serial.log; then
-                echo "- **Test setup failed** — gadget bind to UDC failed (exit code 1)."
-              fi
-              if grep -q "SERVER_START_FAILED" ci/kernel/qemu-serial.log; then
-                echo "- **Test setup failed** — usbip-server failed to start (exit code 2)."
-              fi
-              if grep -q "DEVLIST_FAILED" ci/kernel/qemu-serial.log; then
-                echo "- **Test assertion failed** — device list query failed (exit code 3)."
-              fi
-              if grep -q "IMPORT_FAILED" ci/kernel/qemu-serial.log; then
-                echo "- **Test assertion failed** — device import failed (exit code 4)."
-              fi
-            else
-              echo "- **QEMU boot failed** — no serial log produced."
-            fi
-          } >> $GITHUB_STEP_SUMMARY
-
-      - name: Upload test results
+      - name: Upload results and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-results
-          path: |
-            ci/test_binaries/results.jsonl
-            ci/kernel/qemu-serial.log
-          if-no-files-found: ignore
+          name: e2e-results-${{ matrix.suite }}
+          path: ci/results/${{ matrix.suite }}
+          if-no-files-found: error

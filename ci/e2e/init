@@ -1,0 +1,32 @@
+#!/bin/sh
+# /init of the end-to-end VM. Runs one suite, named on the kernel command line
+# as e2e.suite=NAME, and powers off. The verdict is NOT decided here: the host
+# reads the results from the share (ci/e2e/verify_results.py), so a VM that
+# crashes, hangs or never gets this far counts as a failure.
+
+export PATH=/bin:/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /tmp /run /config /share
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mount -t configfs configfs /config
+mkdir -p /tmp/home
+ip link set lo up
+
+echo "=== E2E VM booted: $(uname -r) ==="
+SUITE=$(sed -n 's/.*e2e\.suite=\([a-z]*\).*/\1/p' /proc/cmdline)
+
+if mount -t 9p -o trans=virtio,version=9p2000.L,cache=none share /share; then
+    sh /e2e/run-suite.sh "${SUITE}"
+    dmesg > /share/dmesg.log
+    sync
+else
+    echo "FATAL: cannot mount the 9p results share"
+fi
+
+echo "=== E2E VM powering off ==="
+usbprobe poweroff
