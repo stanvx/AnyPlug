@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.anyplug.client.ClientSupport
 import com.anyplug.model.DiscoveredServer
 import com.anyplug.model.LocalUsbDevice
 import com.anyplug.ui.components.DeviceCard
@@ -56,6 +57,7 @@ fun MainScreen(
     isServiceRunning: Boolean,
     serviceModeText: String,
     sharedDeviceName: String = "",
+    clientSupport: ClientSupport = ClientSupport.SHARE_ONLY,
 ) {
     var selectedTab by remember { mutableStateOf(0) }
 
@@ -108,7 +110,13 @@ fun MainScreen(
                     onStartServer = onStartServer,
                     sharedDeviceName = sharedDeviceName,
                 )
-                1 -> ClientPanel(discoveredServers, onConnectToServer, onRefreshDiscovery)
+                1 -> {
+                    ClientSupportNotice(clientSupport)
+                    if (clientSupport.canConnect) {
+                        Spacer(modifier = Modifier.height(16.dp))
+                        ClientPanel(discoveredServers, onConnectToServer, onRefreshDiscovery)
+                    }
+                }
             }
         }
     }
@@ -187,6 +195,14 @@ private fun ServerPanel(
 }
 
 // ── Client panel ───────────────────────────────────────────────────────
+
+/** Says what this device can do before offering any way to connect. */
+@Composable
+private fun ClientSupportNotice(support: ClientSupport) {
+    SectionHeader(support.title)
+    Spacer(modifier = Modifier.height(8.dp))
+    EmptyState(message = support.message)
+}
 
 @Composable
 private fun ClientPanel(

@@ -1,250 +1,110 @@
 package com.anyplug.client
 
-import kotlinx.coroutines.*
-import com.anyplug.WakeLockManager
-import java.io.InputStream
+import com.anyplug.protocol.UsbIpWire
 import java.io.IOException
-import java.io.OutputStream
-import java.net.Socket
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
- * Android USB/IP Client — imports remote USB devices.
+ * Uses a USB device shared by another machine, on rooted devices only.
  *
- * Connects to a USB/IP server, requests a device import, and
- * forwards URBs to the VHCI kernel module (root required for VHCI).
+ * All the work happens in [VhciAttachMain], which runs as root and hands the
+ * connection to the kernel. This class starts that helper, relays its answer
+ * and keeps it alive. Without root and the vhci_hcd driver the attempt fails;
+ * there is no fallback, see [ClientSupport].
  *
- * Falls back to a userspace VHCI bridge on non-rooted devices
- * (limited to HID devices via /dev/uinput).
+ * @param apkPath path of the installed APK, which holds the helper's code
  */
 class UsbIpClient(
+    private val apkPath: String,
     private val serverHost: String,
-    private val serverPort: Int = 3240,
+    private val serverPort: Int = UsbIpWire.DEFAULT_PORT,
     private val busId: String,
-    private val wakeLockManager: WakeLockManager? = null
 ) {
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var socket: Socket? = null
-    private var running = false
-    private var seqnum = 0
+    private val lock = Any()
+    private var process: Process? = null
+    private var stopped = false
 
     /**
-     * Callback for URB submissions from the kernel VHCI driver.
-     * The client app must forward these to the server.
+     * Attach the device and block until [stop].
+     *
+     * @param onAttached called once the kernel has accepted the device
+     * @throws IOException if the device could not be attached, or was lost
      */
-    interface UrbCallback {
-        /** Kernel wants to submit a URB to the remote device. */
-        suspend fun onUrbSubmit(
-            seqnum: Int, devid: Int, direction: Int, ep: Int,
-            flags: Int, dataLen: Int, setup: ByteArray, data: ByteArray
-        ): UrbResult
-
-        /** A previously submitted URB was cancelled. */
-        fun onUrbCancel(seqnum: Int)
-    }
-
-    data class UrbResult(
-        val status: Int,       // 0 = success, negative = errno
-        val actualLength: Int,
-        val data: ByteArray    // only for IN transfers
-    )
-
-    companion object {
-        const val DEFAULT_PORT = 3240
-        const val USBIP_VERSION = 0x0111
-        // Protocol commands
-        const val OP_REQ_DEVLIST  = 0x8003
-        const val OP_REP_DEVLIST  = 0x0005
-        const val OP_REQ_IMPORT   = 0x8006
-        const val OP_REP_IMPORT   = 0x0007
-        const val USBIP_CMD_SUBMIT = 0x0001
-        const val USBIP_RET_SUBMIT = 0x0003
-        const val USBIP_RET_UNLINK = 0x0002
-    }
-
-    suspend fun start() {
-        running = true
-
-        try {
-            withContext(Dispatchers.IO) {
-                socket = Socket(serverHost, serverPort).apply {
-                    tcpNoDelay = true
-                }
-            }
-        } catch (e: Exception) {
-            socket = null
-            throw IOException("Cannot connect to $serverHost:$serverPort", e)
+    fun run(onAttached: () -> Unit) {
+        val request = listOf(serverHost, serverPort.toString(), busId)
+        if (request.any { it.isBlank() || '\n' in it || '\r' in it }) {
+            throw IOException("Enter a server address and a bus ID.")
         }
-
-        val s = socket ?: throw IOException("Socket was not initialized")
-        val input = s.getInputStream()
-        val output = s.getOutputStream()
-
-        // Request import
-        requestImport(input, output)
-
-        // Enter URB loop
-        urbLoop(input, output)
-    }
-
-    fun stop() {
-        running = false
-        scope.cancel()
-        socket?.close()
-    }
-
-    /**
-     * Submit a URB from the kernel VHCI to the remote server.
-     * Called by the VHCI driver bridge when the kernel submits an URB.
-     */
-    suspend fun submitUrb(
-        devid: Int, direction: Int, ep: Int,
-        flags: Int, dataLen: Int, setup: ByteArray, data: ByteArray
-    ): UrbResult {
-        val s = socket ?: return UrbResult(-108/*ESHUTDOWN*/, 0, ByteArray(0))
-        val output = s.getOutputStream()
-        val input = s.getInputStream()
-
-        seqnum++
-
-        // Acquire transfer wake lock before URB submission
-        wakeLockManager?.acquireTransferWakeLock()
-
+        if (busId.toByteArray().size >= UsbIpWire.BUSID_SIZE) {
+            throw IOException("The bus ID is too long.")
+        }
+        val helper = startHelper() ?: return
         try {
-            // Build CMD_SUBMIT
-            val cmdBuf = ByteBuffer.allocate(8 + 48 + data.size).order(ByteOrder.BIG_ENDIAN)
-
-            // USB/IP header
-            cmdBuf.putShort(USBIP_VERSION.toShort())
-            cmdBuf.putShort(USBIP_CMD_SUBMIT.toShort())
-            cmdBuf.putInt(0)
-
-            // CMD_SUBMIT struct
-            cmdBuf.putInt(seqnum)
-            cmdBuf.putInt(devid)
-            cmdBuf.putInt(direction)
-            cmdBuf.putInt(ep)
-            cmdBuf.putInt(flags)
-            cmdBuf.putInt(dataLen)
-            cmdBuf.putInt(0) // start_frame
-            cmdBuf.putInt(0) // number_of_packets
-            cmdBuf.putInt(0) // interval
-            cmdBuf.put(setup)
-
-            // OUT data
-            if (direction == 0 && data.isNotEmpty()) {
-                cmdBuf.put(data)
-            }
-
-            withContext(Dispatchers.IO) {
-                output.write(cmdBuf.array())
-                output.flush()
-            }
-
-            // Read RET_SUBMIT
-            val retHeader = ByteArray(8)
-            val retStruct = ByteArray(40)
-
-            withContext(Dispatchers.IO) {
-                if (!readExact(input, retHeader)) {
-                    throw IOException("Server closed connection before RET_SUBMIT header")
-                }
-                if (!readExact(input, retStruct)) {
-                    throw IOException("Server closed connection before RET_SUBMIT body")
-                }
-            }
-
-            val ret = ByteBuffer.wrap(retStruct).order(ByteOrder.BIG_ENDIAN)
-            val retSeqnum = ret.getInt(0)
-            val retDevid = ret.getInt(4)
-            val retStatus = ret.getInt(16)
-            val retActualLen = ret.getInt(20)
-
-            // Read IN data if present
-            val inData = if (direction == 1 && retStatus == 0 && retActualLen > 0) {
-                val buf = ByteArray(retActualLen)
-                withContext(Dispatchers.IO) {
-                    if (!readExact(input, buf)) {
-                        throw IOException("Server closed connection mid-IN data")
-                    }
-                }
-                buf
-            } else {
-                ByteArray(0)
-            }
-
-            return UrbResult(retStatus, retActualLen, inData)
+            helper.outputStream.write(request.joinToString("\n", postfix = "\n").toByteArray())
+            helper.outputStream.flush()
+            relay(helper, onAttached)
+        } catch (e: IOException) {
+            // Closing the streams from stop() ends up here as well.
+            if (!isStopped()) throw e
         } finally {
-            // Release transfer wake lock after URB completes
-            wakeLockManager?.releaseTransferWakeLock()
+            closeInput(helper)
         }
     }
 
-    // ─── Private ─────────────────────────────────────────────
-
-    private fun requestImport(input: InputStream, output: OutputStream) {
-        if (busId.isBlank()) {
-            throw IllegalStateException("Bus ID is required")
+    /** Detach the device. The helper notices that its input has closed. */
+    fun stop() {
+        val helper = synchronized(lock) {
+            stopped = true
+            process
         }
-        val busidBytes = busId.toByteArray(Charsets.UTF_8)
-        if (busidBytes.size > 32) {
-            throw IllegalStateException("Bus ID exceeds 32 bytes: ${busidBytes.size}")
-        }
-
-        val reqBuf = ByteBuffer.allocate(8 + 32).order(ByteOrder.BIG_ENDIAN)
-
-        // USB/IP header
-        reqBuf.putShort(USBIP_VERSION.toShort())
-        reqBuf.putShort(OP_REQ_IMPORT.toShort())
-        reqBuf.putInt(0)
-
-        // Busid (32 bytes, null-padded)
-        val paddedBusid = ByteArray(32)
-        System.arraycopy(busidBytes, 0, paddedBusid, 0, busidBytes.size)
-        reqBuf.put(paddedBusid)
-
-        output.write(reqBuf.array())
-        output.flush()
-
-        // Read reply header (8 bytes — must read all of them)
-        val replyHeader = ByteArray(8)
-        if (!readExact(input, replyHeader)) {
-            throw IOException("Server closed connection before sending import reply")
-        }
-
-        val rh = ByteBuffer.wrap(replyHeader).order(ByteOrder.BIG_ENDIAN)
-        val command = rh.getShort(2).toInt() and 0xFFFF
-        val status = rh.getInt(4)
-
-        if (command != OP_REP_IMPORT) {
-            throw IllegalStateException("Unexpected reply: 0x${command.toString(16)}")
-        }
-        if (status != 0) {
-            throw IllegalStateException("Import rejected: status=$status")
-        }
-
-        // Read device entry (312 bytes) + descriptor tree
-        val entryAndDesc = ByteArray(4096)
-        if (!readExact(input, entryAndDesc)) {
-            throw IOException("Server closed connection before sending import payload")
-        }
-        // Parse descriptors to verify device identity
+        helper?.let { closeInput(it) }
     }
 
-    private fun readExact(input: InputStream, buf: ByteArray): Boolean {
-        var offset = 0
-        while (offset < buf.size) {
-            val n = input.read(buf, offset, buf.size - offset)
-            if (n < 0) return false
-            offset += n
+    private fun relay(helper: Process, onAttached: () -> Unit) {
+        var attached = false
+        var lastOutput = ""
+        helper.inputStream.bufferedReader().forEachLine { line ->
+            when {
+                line == VhciAttachMain.REPLY_ATTACHED -> {
+                    attached = true
+                    if (!isStopped()) onAttached()
+                }
+                line == VhciAttachMain.REPLY_GONE ->
+                    throw IOException("The connection to $serverHost was lost.")
+                line.startsWith(VhciAttachMain.REPLY_ERROR) ->
+                    throw IOException(line.removePrefix(VhciAttachMain.REPLY_ERROR))
+                line.isNotBlank() -> lastOutput = line
+            }
         }
-        return true
+        if (isStopped()) return
+        throw IOException(
+            when {
+                attached -> "The connection to $serverHost was lost."
+                lastOutput.isEmpty() -> "AnyPlug was not given root access."
+                else -> "AnyPlug could not run as root: $lastOutput"
+            },
+        )
     }
 
-    private suspend fun urbLoop(input: InputStream, output: OutputStream) {
-        // The client primarily initiates URBs via submitUrb(),
-        // but the server may send async RET_UNLINK or RET_SUBMIT
-        // for previously submitted URBs.
+    /** Null if [stop] came first. */
+    private fun startHelper(): Process? {
+        // Only the APK path reaches the root shell. Everything the user or the
+        // network supplied goes through standard input.
+        require('\'' !in apkPath) { "unexpected APK path" }
+        val command = "CLASSPATH='$apkPath' exec app_process /system/bin " +
+            VhciAttachMain::class.java.name
+        synchronized(lock) {
+            if (stopped) return null
+            return try {
+                ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
+            } catch (e: IOException) {
+                throw IOException("This device is not rooted, so it cannot use remote USB devices.", e)
+            }.also { process = it }
+        }
+    }
+
+    private fun isStopped(): Boolean = synchronized(lock) { stopped }
+
+    private fun closeInput(helper: Process) {
+        runCatching { helper.outputStream.close() }
     }
 }
