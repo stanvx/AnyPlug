@@ -39,11 +39,15 @@ pub struct Cli {
     #[arg(long, value_parser = parse_vid_pid)]
     pub allow: Vec<(u16, u16)>,
 
-    /// Disable connection confirmation prompt
+    /// Acknowledge that clients can import devices without being confirmed.
+    /// Confirmation is not implemented; without this flag the server only logs
+    /// a warning about it
     #[arg(long)]
     pub no_confirm: bool,
 
-    /// Enable AES-256-GCM encryption
+    /// Refuse clients that do not use an encrypted tunnel (AES-256-GCM).
+    /// Such clients need `usbip-client --encrypt`; the kernel's own usbip tool
+    /// cannot connect. Peers are not authenticated
     #[arg(long)]
     pub encrypt: bool,
 
@@ -188,6 +192,28 @@ mod interface_lookup {
     }
 }
 
+/// Resolves on SIGINT or SIGTERM. The handlers are installed immediately.
+#[cfg(unix)]
+fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
 #[tokio::main]
 async fn main() -> UsbIpResult<()> {
     tracing_subscriber::registry()
@@ -260,10 +286,21 @@ async fn main() -> UsbIpResult<()> {
             }
         },
         None => {
-            if let Some(api_port) = cli.api_port {
-                server.run_with_api(api_port).await?;
-            } else {
-                server.run().await?;
+            let signal = termination_signal()?;
+            let serve = async {
+                match cli.api_port {
+                    Some(api_port) => server.run_with_api(api_port).await,
+                    None => server.run().await,
+                }
+            };
+            tokio::pin!(serve);
+            tokio::select! {
+                result = &mut serve => result?,
+                _ = signal => {
+                    tracing::info!("shutting down");
+                    server.shutdown();
+                    serve.await?;
+                },
             }
         },
     }

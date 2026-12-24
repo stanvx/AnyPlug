@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[cfg(unix)]
-use usbip_client::daemon::{DaemonCommand, DaemonConfig, DaemonManager};
+use usbip_client::daemon::{termination_signal, DaemonCommand, DaemonConfig, DaemonManager};
 use usbip_client::{Client, ClientConfig};
 use usbip_core::error::UsbIpResult;
 
@@ -29,6 +29,9 @@ enum Commands {
     List {
         /// Server address (host:port)
         server: SocketAddr,
+        /// Use an encrypted tunnel (AnyPlug servers only)
+        #[arg(long)]
+        encrypt: bool,
     },
     /// Import a USB device from a server (foreground mode)
     Connect {
@@ -39,6 +42,10 @@ enum Commands {
         /// Don't auto-reconnect on disconnect
         #[arg(long)]
         no_reconnect: bool,
+        /// Use an encrypted tunnel (AnyPlug servers only). Protects against
+        /// eavesdropping, but does not verify the identity of the server
+        #[arg(long)]
+        encrypt: bool,
     },
     /// Run as persistent background daemon
     #[cfg(unix)]
@@ -68,6 +75,9 @@ enum DaemonCtlAction {
         server: SocketAddr,
         /// Device bus ID to import
         busid: String,
+        /// Use an encrypted tunnel (AnyPlug servers only)
+        #[arg(long)]
+        encrypt: bool,
     },
     /// Tell the daemon to disconnect a device
     Disconnect {
@@ -105,9 +115,13 @@ async fn main() -> UsbIpResult<()> {
             }
         },
 
-        Commands::List { server } => {
-            let config =
-                ClientConfig { server_addr: Some(server), use_mdns: false, ..Default::default() };
+        Commands::List { server, encrypt } => {
+            let config = ClientConfig {
+                server_addr: Some(server),
+                use_mdns: false,
+                encrypt,
+                ..Default::default()
+            };
             let client = Client::new(config)?;
             let devices = client.list_remote_devices(server).await?;
 
@@ -127,28 +141,15 @@ async fn main() -> UsbIpResult<()> {
             }
         },
 
-        Commands::Connect { server, busid, no_reconnect } => {
+        Commands::Connect { server, busid, no_reconnect, encrypt } => {
             let config = ClientConfig {
                 server_addr: Some(server),
                 use_mdns: false,
                 auto_reconnect: !no_reconnect,
+                encrypt,
                 ..Default::default()
             };
-            let client = Client::new(config)?;
-
-            println!("Importing device {} from {}...", busid, server);
-            let imported = client.import_device(server, &busid).await?;
-
-            println!(
-                "Device imported: {:04x}:{:04x}",
-                imported.device_entry.vid(),
-                imported.device_entry.pid(),
-            );
-            println!("Press Ctrl+C to detach.");
-
-            // Wait for signal
-            tokio::signal::ctrl_c().await?;
-            println!("\nDetaching device...");
+            connect(Client::new(config)?, server, &busid).await?;
         },
 
         #[cfg(unix)]
@@ -197,8 +198,8 @@ async fn main() -> UsbIpResult<()> {
             }
 
             let cmd = match action {
-                DaemonCtlAction::Connect { server, busid } => {
-                    DaemonCommand::Connect { server, busid }
+                DaemonCtlAction::Connect { server, busid, encrypt } => {
+                    DaemonCommand::Connect { server, busid, encrypt }
                 },
                 DaemonCtlAction::Disconnect { busid } => DaemonCommand::Disconnect { busid },
                 DaemonCtlAction::Status => DaemonCommand::Status,
@@ -235,4 +236,39 @@ async fn main() -> UsbIpResult<()> {
     }
 
     Ok(())
+}
+
+/// Import a device and keep it attached until a signal or a final failure.
+async fn connect(client: Client, server: SocketAddr, busid: &str) -> UsbIpResult<()> {
+    // Installed first, so a signal during the import cannot leave the device
+    // attached.
+    let signal = termination_signal()?;
+    tokio::pin!(signal);
+
+    println!("Importing device {busid} from {server}...");
+    let mut device = tokio::select! {
+        imported = client.import_device(server, busid) => imported?,
+        _ = &mut signal => return Ok(()),
+    };
+    println!(
+        "Device imported: {:04x}:{:04x}",
+        device.device_entry.vid(),
+        device.device_entry.pid(),
+    );
+    println!("Press Ctrl+C to detach.");
+
+    tokio::select! {
+        closed = device.wait_closed() => return closed,
+        _ = &mut signal => {},
+    }
+    println!("Detaching device...");
+    device.detach().await;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }

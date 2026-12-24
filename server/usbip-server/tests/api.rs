@@ -18,8 +18,10 @@ use axum::http::StatusCode;
 use tokio::sync::Mutex;
 use tower::util::ServiceExt;
 
-use usbip_core::protocol::{UsbIpDeviceEntry, U16BE, U32BE};
+use usbip_core::protocol::UsbIpDeviceEntry;
 use usbip_server::api::{self, DeviceLister, DiscoveredServer, MdnsBrowser, RemoteImporter};
+use usbip_server::usb_backend::make_test_entry;
+use usbip_server::ExportRegistry;
 
 /// Serialise env-var manipulation across tests so they don't trip each other up.
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -103,39 +105,12 @@ impl RemoteImporter for FailingImporter {
     fn abort(&self, _busid: &str) {}
 }
 
-fn make_entry(busid: &str, vid: u16, pid: u16) -> UsbIpDeviceEntry {
-    let mut entry = UsbIpDeviceEntry {
-        path: [0u8; 256],
-        busid: [0u8; 32],
-        busnum: U32BE::new(1),
-        devnum: U32BE::new(1),
-        speed: U32BE::new(3),
-        id_vendor: U16BE::new(vid),
-        id_product: U16BE::new(pid),
-        bcd_device: U16BE::new(0x0100),
-        b_device_class: 0,
-        b_device_sub_class: 0,
-        b_device_protocol: 0,
-        b_configuration_value: 1,
-        b_num_configurations: 1,
-        b_num_interfaces: 1,
-    };
-    let busid_bytes = busid.as_bytes();
-    let copy_len = busid_bytes.len().min(31);
-    entry.busid[..copy_len].copy_from_slice(&busid_bytes[..copy_len]);
-    let path = format!("/sys/bus/usb/devices/{}", busid);
-    let path_bytes = path.as_bytes();
-    let copy_len = path_bytes.len().min(255);
-    entry.path[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
-    entry
-}
-
 // ── App builders ────────────────────────────────────────────────────
 
 fn test_app_with_browser(browser: Arc<dyn MdnsBrowser + Send + Sync>) -> axum::Router {
     test_app_with_browser_and_lister_and_importer(
         browser,
-        Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         Arc::new(FailingImporter),
     )
 }
@@ -147,7 +122,8 @@ fn test_app_with_browser_and_lister_and_importer(
 ) -> axum::Router {
     let state = api::AppState {
         start_time: std::time::Instant::now(),
-        exports: Arc::new(Mutex::new(HashMap::<String, (SocketAddr, UsbIpDeviceEntry)>::new())),
+        exports: ExportRegistry::new(),
+        imports: Arc::default(),
         device_lister: lister,
         mdns_browser: browser,
         remote_importer: importer,
@@ -319,7 +295,7 @@ async fn status_returns_all_expected_fields() {
 /// production wiring (no mock path).
 #[tokio::test]
 async fn devices_uses_lister_from_server_with_backend() {
-    use usbip_server::usb_backend::{make_test_entry, FakeBackend};
+    use usbip_server::usb_backend::FakeBackend;
     use usbip_server::Server;
     use usbip_server::ServerConfig;
 
@@ -363,16 +339,15 @@ async fn status_uptime_advances_from_start_time() {
 }
 
 /// `POST /api/connect` returns 200 with `{busid, vid, pid, status}` from the
-/// injected `RemoteImporter`, and stores the entry in AppState so a follow-up
-/// `GET /api/devices` shows it as exported.
+/// injected `RemoteImporter`.
 #[tokio::test]
 async fn connect_returns_imported_device_info() {
     let browser = Arc::new(FakeBrowser::new(vec![]));
-    let importer = Arc::new(FakeImporter::new(make_entry("2-3", 0x1234, 0x5678)));
+    let importer = Arc::new(FakeImporter::new(make_test_entry("2-3", 0x1234, 0x5678)));
 
     let router = test_app_with_browser_and_lister_and_importer(
         browser,
-        Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         importer.clone(),
     );
 
@@ -403,7 +378,7 @@ async fn connect_returns_structured_error_on_importer_failure() {
     let browser = Arc::new(FakeBrowser::new(vec![]));
     let router = test_app_with_browser_and_lister_and_importer(
         browser,
-        Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         Arc::new(FailingImporter),
     );
 
@@ -421,18 +396,18 @@ async fn connect_returns_structured_error_on_importer_failure() {
     assert!(body["message"].is_string(), "message must be present");
 }
 
-/// Connect → device is exported → disconnect → device is gone → re-connect works.
+/// Connect, disconnect, connect again.
 #[tokio::test]
 async fn disconnect_then_reconnect_round_trip() {
     let browser = Arc::new(FakeBrowser::new(vec![]));
-    let importer = Arc::new(FakeImporter::new(make_entry("2-3", 0x1234, 0x5678)));
-    let exports: Arc<Mutex<HashMap<String, (SocketAddr, UsbIpDeviceEntry)>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let importer = Arc::new(FakeImporter::new(make_test_entry("2-3", 0x1234, 0x5678)));
+    let imports: Arc<Mutex<HashMap<String, (SocketAddr, UsbIpDeviceEntry)>>> = Arc::default();
 
     let state = Arc::new(api::AppState {
         start_time: std::time::Instant::now(),
-        exports: exports.clone(),
-        device_lister: Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        exports: ExportRegistry::new(),
+        imports: imports.clone(),
+        device_lister: Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         mdns_browser: browser,
         remote_importer: importer.clone(),
         config: Arc::new(tokio::sync::RwLock::new(api::ApiConfig {
@@ -455,7 +430,7 @@ async fn disconnect_then_reconnect_round_trip() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "imported");
-    assert_eq!(exports.lock().await.len(), 1, "device should be exported");
+    assert_eq!(imports.lock().await.len(), 1, "device should be recorded");
 
     // 2. Disconnect: removes the entry.
     let (status, body) = post_json(
@@ -466,7 +441,7 @@ async fn disconnect_then_reconnect_round_trip() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "disconnected");
-    assert_eq!(exports.lock().await.len(), 0, "exports should be empty after disconnect");
+    assert_eq!(imports.lock().await.len(), 0, "imports should be empty after disconnect");
 
     // 3. Re-connect the same busid: must succeed (not "already exported").
     let (status, body) = post_json(
@@ -562,8 +537,9 @@ async fn ws_events_forwards_latency_frames() {
 
     let state = Arc::new(api::AppState {
         start_time: std::time::Instant::now(),
-        exports: Arc::new(Mutex::new(HashMap::new())),
-        device_lister: Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        exports: ExportRegistry::new(),
+        imports: Arc::default(),
+        device_lister: Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         mdns_browser: browser,
         remote_importer: Arc::new(FailingImporter),
         config: Arc::new(tokio::sync::RwLock::new(api::ApiConfig::default())),

@@ -7,35 +7,35 @@
 //! ## Architecture
 //!
 //! ```text
-//! systemd → usbip-client --daemon
-//!              │
-//!              ├─ Unix socket listener (/var/run/usbip-client.sock)
-//!              │    handles: connect, disconnect, status, shutdown
-//!              │
-//!              ├─ config watcher (/etc/usbip-client/config.toml)
-//!              │
-//!              └─ auto-connect tasks (one per configured device)
-//!                   reconnects with exponential backoff (1s..16s max)
+//! systemd -> usbip-client daemon
+//!              |
+//!              |- Unix socket listener: connect, disconnect, status, shutdown
+//!              |
+//!              '- one monitor per device: imports it, reconnects with backoff
 //! ```
 //!
-//! The daemon does **not** run the existing foreground `connect` code path.
-//! It manages its own connections with automatic reconnection logic.
+//! A managed device is retried after every kind of failure, since the server
+//! may be off or the device unplugged at the moment. SIGTERM, SIGINT and the
+//! shutdown command detach all devices before the daemon exits.
 
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info};
 
 use usbip_core::error::*;
 
 use crate::client::{Client, ClientConfig};
-use crate::reconnect::{decide_reconnect, ReconnectConfig, ReconnectDecision, ReconnectState};
+use crate::imported::{ImportStatus, Monitor};
 
 // ── Configuration ────────────────────────────────────────────────────────
 
@@ -57,6 +57,9 @@ pub struct ConnectionConfig {
     pub server: SocketAddr,
     /// USB bus ID to import.
     pub busid: String,
+    /// Use an encrypted tunnel (AnyPlug servers only).
+    #[serde(default)]
+    pub encrypt: bool,
 }
 
 fn default_socket_path() -> PathBuf {
@@ -122,7 +125,12 @@ impl DaemonConfig {
 #[serde(tag = "command", content = "args")]
 pub enum DaemonCommand {
     /// Connect to a server and import a device.
-    Connect { server: SocketAddr, busid: String },
+    Connect {
+        server: SocketAddr,
+        busid: String,
+        #[serde(default)]
+        encrypt: bool,
+    },
     /// Disconnect an imported device.
     Disconnect { busid: String },
     /// Query daemon status (connected devices, etc.).
@@ -141,272 +149,188 @@ pub struct DaemonResponse {
     pub connections: Option<Vec<ConnectionStatus>>,
 }
 
+impl DaemonResponse {
+    fn ok(message: String) -> Self {
+        Self { status: "ok".to_string(), message: Some(message), connections: None }
+    }
+
+    fn error(message: String) -> Self {
+        Self { status: "error".to_string(), message: Some(message), connections: None }
+    }
+}
+
 /// Status of a single connection managed by the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionStatus {
     pub server: SocketAddr,
     pub busid: String,
-    pub state: String, // "connected", "connecting", "disconnected", "error"
+    /// "connected", "connecting", "disconnected" or "error: ...".
+    pub state: String,
     pub error: Option<String>,
 }
 
 // ── Daemon manager ──────────────────────────────────────────────────────
 
-/// Tracks a single managed device connection.
-#[derive(Debug)]
+/// A device the daemon keeps imported.
 struct ManagedConnection {
     config: ConnectionConfig,
-    state: ConnectionState,
-    /// Handle to cancel the connection task.
-    cancel_token: tokio_util::sync::CancellationToken,
+    monitor: Monitor,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum ConnectionState {
-    Disconnected,
-    Connecting,
-    Connected,
-    Error(String),
+/// State shared with the socket handlers.
+struct Shared {
+    client: Client,
+    connections: Mutex<Vec<ManagedConnection>>,
+    shutdown: CancellationToken,
+}
+
+impl Shared {
+    /// Start importing a device unless it is managed already.
+    async fn add(&self, config: ConnectionConfig) -> UsbIpResult<bool> {
+        let mut connections = self.connections.lock().await;
+        // Checked under the lock: `run` cancels first and then empties the list.
+        if self.shutdown.is_cancelled() {
+            return Err(ErrorKind::ConnectionClosed.into());
+        }
+        if connections
+            .iter()
+            .any(|c| c.config.busid == config.busid && c.config.server == config.server)
+        {
+            return Ok(false);
+        }
+        let client = self.client.with_encryption(config.encrypt);
+        let monitor = client.maintain_device(config.server, &config.busid).await?;
+        info!("Managing {} from {}", config.busid, config.server);
+        connections.push(ManagedConnection { config, monitor });
+        Ok(true)
+    }
+
+    /// Stop managing the first device that matches, and detach it.
+    async fn remove(&self, matches: impl Fn(&ConnectionConfig) -> bool) -> bool {
+        let removed = {
+            let mut connections = self.connections.lock().await;
+            let index = connections.iter().position(|c| matches(&c.config));
+            index.map(|index| connections.remove(index))
+        };
+        match removed {
+            Some(connection) => {
+                connection.monitor.stop().await;
+                true
+            },
+            None => false,
+        }
+    }
 }
 
 /// The main daemon manager.
 pub struct DaemonManager {
     config: DaemonConfig,
-    client: Arc<Client>,
-    connections: Arc<Mutex<Vec<ManagedConnection>>>,
-    shutdown_token: tokio_util::sync::CancellationToken,
+    shared: Arc<Shared>,
 }
 
 impl DaemonManager {
     /// Create a new daemon manager with the given config.
     pub fn new(config: DaemonConfig) -> UsbIpResult<Self> {
-        let client_config = ClientConfig {
-            use_mdns: false,
-            auto_reconnect: false, // daemon manages reconnect itself
-            ..Default::default()
-        };
-        let client = Client::new(client_config)?;
-        Ok(Self {
-            config,
-            client: Arc::new(client),
-            connections: Arc::new(Mutex::new(Vec::new())),
-            shutdown_token: tokio_util::sync::CancellationToken::new(),
-        })
+        let client = Client::new(ClientConfig { use_mdns: false, ..Default::default() })?;
+        Ok(Self::with_client(config, client))
     }
 
-    /// Run the daemon: start the Unix socket listener and auto-connect tasks.
+    /// Create a manager that imports devices through `client`.
+    pub fn with_client(config: DaemonConfig, client: Client) -> Self {
+        let shared = Shared {
+            client,
+            connections: Mutex::new(Vec::new()),
+            shutdown: CancellationToken::new(),
+        };
+        Self { config, shared: Arc::new(shared) }
+    }
+
+    /// Run until [`Self::shutdown`] or a termination signal, then detach all
+    /// devices.
     pub async fn run(&self) -> UsbIpResult<()> {
-        // Ensure socket directory exists
-        if let Some(parent) = self.config.socket_path.parent() {
-            fs::create_dir_all(parent).map_err(ErrorKind::Io)?;
+        let signal = termination_signal()?;
+        let path = &self.config.socket_path;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
-
-        // Remove stale socket file if present
-        if self.config.socket_path.exists() {
-            fs::remove_file(&self.config.socket_path).map_err(ErrorKind::Io)?;
+        if path.exists() {
+            // Left behind by a crash, unless someone still answers on it.
+            if UnixStream::connect(path).await.is_ok() {
+                return Err(ErrorKind::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("another daemon is running on {}", path.display()),
+                ))
+                .into());
+            }
+            fs::remove_file(path)?;
         }
+        let listener = UnixListener::bind(path)?;
+        info!("Daemon listening on {}", path.display());
 
-        // Start Unix socket listener
-        let listener = UnixListener::bind(&self.config.socket_path).map_err(ErrorKind::Io)?;
-
-        info!("Daemon listening on {}", self.config.socket_path.display());
-
-        // Start auto-connect for configured devices
-        for conn_cfg in &self.config.connections {
-            self.start_auto_connect(conn_cfg.clone());
-        }
-
-        // Accept incoming Unix socket connections
-        loop {
-            tokio::select! {
-                accept_result = listener.accept() => {
-                    match accept_result {
-                        Ok((stream, _addr)) => {
-                            let connections = self.connections.clone();
-                            let shutdown_token = self.shutdown_token.clone();
-                            let client = self.client.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_connection(stream, client, connections, shutdown_token).await {
-                                    error!("Socket handler error: {}", e);
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            error!("Failed to accept Unix socket connection: {}", e);
-                        }
-                    }
-                }
-                _ = self.shutdown_token.cancelled() => {
-                    info!("Daemon shutting down");
-                    break;
-                }
+        let mut result = Ok(());
+        for connection in &self.config.connections {
+            if let Err(e) = self.shared.add(connection.clone()).await {
+                self.shutdown();
+                result = Err(e);
+                break;
             }
         }
-
-        Ok(())
-    }
-
-    /// Start an auto-connect task for the given connection config.
-    fn start_auto_connect(&self, conn_cfg: ConnectionConfig) {
-        let cancel_token = tokio_util::sync::CancellationToken::new();
-        let client = self.client.clone();
-        let connections = self.connections.clone();
-        let shutdown_token = self.shutdown_token.clone();
-        let cfg = conn_cfg.clone();
-
-        // Add to managed connections
-        {
-            let mut conns = connections.blocking_lock();
-            conns.push(ManagedConnection {
-                config: conn_cfg,
-                state: ConnectionState::Disconnected,
-                cancel_token: cancel_token.clone(),
-            });
+        tokio::select! {
+            _ = self.shared.shutdown.cancelled() => {},
+            _ = signal => {},
+            _ = accept_loop(&listener, &self.shared) => {},
         }
 
-        tokio::spawn(async move {
-            auto_connect_loop(cfg, client, connections, cancel_token, shutdown_token).await;
-        });
+        info!("Daemon shutting down");
+        // Refuse further commands before detaching.
+        self.shared.shutdown.cancel();
+        while self.shared.remove(|_| true).await {}
+        let _ = fs::remove_file(path);
+        result
     }
 
     /// Gracefully shut down the daemon.
     pub fn shutdown(&self) {
-        info!("Initiating daemon shutdown");
-        self.shutdown_token.cancel();
+        self.shared.shutdown.cancel();
     }
 }
 
-// ── Auto-connect loop ───────────────────────────────────────────────────
-
-/// Infinite auto-connect loop with exponential backoff.
-async fn auto_connect_loop(
-    config: ConnectionConfig,
-    client: Arc<Client>,
-    connections: Arc<Mutex<Vec<ManagedConnection>>>,
-    cancel_token: tokio_util::sync::CancellationToken,
-    shutdown_token: tokio_util::sync::CancellationToken,
-) {
-    let reconf = ReconnectConfig::default();
-    let mut state = ReconnectState::Active;
-
+async fn accept_loop(listener: &UnixListener, shared: &Arc<Shared>) {
     loop {
-        // Check for cancellation before each attempt.
-        tokio::select! {
-            _ = cancel_token.cancelled() => {
-                info!("Auto-connect cancelled for {} ({})", config.server, config.busid);
-                return;
-            }
-            _ = shutdown_token.cancelled() => return,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-        }
-
-        // Update state to Connecting
-        {
-            let mut conns = connections.lock().await;
-            if let Some(mc) = conns
-                .iter_mut()
-                .find(|c| c.config.busid == config.busid && c.config.server == config.server)
-            {
-                mc.state = ConnectionState::Connecting;
-            }
-        }
-
-        info!("Connecting to {} (busid={})...", config.server, config.busid);
-
-        // Single-shot import — no background reconnect task.
-        match client.import_device_once(config.server, &config.busid).await {
-            Ok(device) => {
-                info!(
-                    "Connected to {} (busid={}, device={:04x}:{:04x})",
-                    config.server,
-                    config.busid,
-                    device.device_entry.vid(),
-                    device.device_entry.pid(),
-                );
-
-                // Update state to Connected
-                {
-                    let mut conns = connections.lock().await;
-                    if let Some(mc) = conns.iter_mut().find(|c| {
-                        c.config.busid == config.busid && c.config.server == config.server
-                    }) {
-                        mc.state = ConnectionState::Connected;
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_connection(stream, &shared).await {
+                        error!("Socket handler error: {e}");
                     }
-                }
-
-                // Await the URB forwarding loop directly.
-                // Returns on disconnect — no polling needed.
-                let result = tokio::select! {
-                    _ = cancel_token.cancelled() => {
-                        info!("Disconnecting {} ({})", config.server, config.busid);
-                        return;
-                    }
-                    _ = shutdown_token.cancelled() => return,
-                    res = client.run_urb_forwarding(config.server, &config.busid) => res,
-                };
-
-                match result {
-                    Ok(()) => {
-                        info!(
-                            "URB forwarding ended cleanly for {} ({})",
-                            config.server, config.busid
-                        );
-                        return;
-                    },
-                    Err(ref e) => {
-                        warn!("Connection to {} ({}) dropped: {}", config.server, config.busid, e);
-                        // Fall through to reconnect logic below.
-                    },
-                }
+                });
             },
             Err(e) => {
-                error!("Failed to connect to {} (busid={}): {}", config.server, config.busid, e);
+                error!("Failed to accept Unix socket connection: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
             },
         }
-
-        // Update state to Error
-        {
-            let mut conns = connections.lock().await;
-            if let Some(mc) = conns
-                .iter_mut()
-                .find(|c| c.config.busid == config.busid && c.config.server == config.server)
-            {
-                mc.state = ConnectionState::Error("connection lost, retrying".to_string());
-            }
-        }
-
-        // Use ReconnectConfig for proper exponential backoff.
-        let delay = match decide_reconnect(
-            &Err(UsbIpError::from(ErrorKind::ConnectionClosed)),
-            &mut state,
-            &reconf,
-        ) {
-            ReconnectDecision::RetryAfter(d) => d,
-            ReconnectDecision::Stop => {
-                warn!("Retry limit exhausted for {} ({}) — stopping", config.server, config.busid);
-                return;
-            },
-        };
-
-        tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = shutdown_token.cancelled() => return,
-            _ = tokio::time::sleep(delay) => {},
-        }
-
-        info!("Retrying connection to {} (busid={})...", config.server, config.busid);
     }
+}
+
+/// Resolves on SIGINT or SIGTERM. The handlers are installed immediately, so
+/// no signal is missed between this call and the first poll.
+pub fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    })
 }
 
 // ── Unix domain socket handler ──────────────────────────────────────────
 
 /// Handle a single CLI connection over the Unix socket.
-async fn handle_connection(
-    mut stream: UnixStream,
-    client: Arc<Client>,
-    connections: Arc<Mutex<Vec<ManagedConnection>>>,
-    shutdown_token: tokio_util::sync::CancellationToken,
-) -> UsbIpResult<()> {
+async fn handle_connection(mut stream: UnixStream, shared: &Shared) -> UsbIpResult<()> {
     let (reader, mut writer) = stream.split();
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
@@ -426,12 +350,8 @@ async fn handle_connection(
         }
 
         let response = match serde_json::from_str::<DaemonCommand>(trimmed) {
-            Ok(cmd) => handle_command(cmd, &client, &connections, &shutdown_token).await,
-            Err(e) => DaemonResponse {
-                status: "error".to_string(),
-                message: Some(format!("invalid command: {}", e)),
-                connections: None,
-            },
+            Ok(cmd) => handle_command(cmd, shared).await,
+            Err(e) => DaemonResponse::error(format!("invalid command: {e}")),
         };
 
         let response_json = serde_json::to_string(&response)
@@ -442,7 +362,7 @@ async fn handle_connection(
         writer.flush().await?;
 
         // If shutdown was requested, stop handling further commands
-        if shutdown_token.is_cancelled() {
+        if shared.shutdown.is_cancelled() {
             break;
         }
     }
@@ -451,140 +371,86 @@ async fn handle_connection(
 }
 
 /// Process a single daemon command.
-async fn handle_command(
-    cmd: DaemonCommand,
-    client: &Arc<Client>,
-    connections: &Arc<Mutex<Vec<ManagedConnection>>>,
-    shutdown_token: &tokio_util::sync::CancellationToken,
-) -> DaemonResponse {
+async fn handle_command(cmd: DaemonCommand, shared: &Shared) -> DaemonResponse {
+    if shared.shutdown.is_cancelled() {
+        return DaemonResponse::error("the daemon is shutting down".into());
+    }
     match cmd {
-        DaemonCommand::Connect { server, busid } => {
-            // Check if already connected
-            {
-                let conns = connections.lock().await;
-                if conns.iter().any(|c| c.config.busid == busid && c.config.server == server) {
-                    return DaemonResponse {
-                        status: "ok".to_string(),
-                        message: Some(format!("already managing {} from {}", busid, server)),
-                        connections: None,
-                    };
-                }
-            }
-
-            // Connect now in foreground (blocking)
-            match client.import_device(server, &busid).await {
-                Ok(device) => {
-                    info!(
-                        "Connected to {} (busid={}, device={:04x}:{:04x})",
-                        server,
-                        busid,
-                        device.device_entry.vid(),
-                        device.device_entry.pid(),
-                    );
-
-                    // Add to managed connections
-                    let cancel_token = tokio_util::sync::CancellationToken::new();
-                    let client_clone = client.clone();
-                    let connections_clone = connections.clone();
-                    let shutdown_token_clone = shutdown_token.clone();
-                    let cfg = ConnectionConfig { server, busid: busid.clone() };
-
-                    {
-                        let mut conns = connections.lock().await;
-                        conns.push(ManagedConnection {
-                            config: cfg.clone(),
-                            state: ConnectionState::Connected,
-                            cancel_token: cancel_token.clone(),
-                        });
-                    }
-
-                    // Spawn monitor task for auto-reconnect
-                    tokio::spawn(async move {
-                        auto_connect_loop(
-                            cfg,
-                            client_clone,
-                            connections_clone,
-                            cancel_token,
-                            shutdown_token_clone,
-                        )
-                        .await;
-                    });
-
-                    DaemonResponse {
-                        status: "ok".to_string(),
-                        message: Some(format!(
-                            "imported {:04x}:{:04x} from {}",
-                            device.device_entry.vid(),
-                            device.device_entry.pid(),
-                            server,
-                        )),
-                        connections: None,
-                    }
-                },
-                Err(e) => DaemonResponse {
-                    status: "error".to_string(),
-                    message: Some(format!("import failed: {}", e)),
-                    connections: None,
-                },
-            }
+        DaemonCommand::Connect { server, busid, encrypt } => {
+            connect(ConnectionConfig { server, busid, encrypt }, shared).await
         },
 
         DaemonCommand::Disconnect { busid } => {
-            let mut conns = connections.lock().await;
-            if let Some(pos) = conns.iter().position(|c| c.config.busid == busid) {
-                let mc = conns.remove(pos);
-                mc.cancel_token.cancel();
-                info!("Disconnected device {}", busid);
-                DaemonResponse {
-                    status: "ok".to_string(),
-                    message: Some(format!("disconnected {}", busid)),
-                    connections: None,
-                }
+            if shared.remove(|c| c.busid == busid).await {
+                info!("Disconnected device {busid}");
+                DaemonResponse::ok(format!("disconnected {busid}"))
             } else {
-                DaemonResponse {
-                    status: "error".to_string(),
-                    message: Some(format!("no connection found for busid {}", busid)),
-                    connections: None,
-                }
+                DaemonResponse::error(format!("no connection found for busid {busid}"))
             }
         },
 
         DaemonCommand::Status => {
-            let conns = connections.lock().await;
-            let status_list: Vec<ConnectionStatus> = conns
-                .iter()
-                .map(|c| ConnectionStatus {
-                    server: c.config.server,
-                    busid: c.config.busid.clone(),
-                    state: match &c.state {
-                        ConnectionState::Disconnected => "disconnected".to_string(),
-                        ConnectionState::Connecting => "connecting".to_string(),
-                        ConnectionState::Connected => "connected".to_string(),
-                        ConnectionState::Error(e) => format!("error: {}", e),
-                    },
-                    error: match &c.state {
-                        ConnectionState::Error(e) => Some(e.clone()),
-                        _ => None,
-                    },
-                })
-                .collect();
-
+            let connections = shared.connections.lock().await;
             DaemonResponse {
                 status: "ok".to_string(),
                 message: None,
-                connections: Some(status_list),
+                connections: Some(connections.iter().map(connection_status).collect()),
             }
         },
 
         DaemonCommand::Shutdown => {
             info!("Shutdown requested via Unix socket");
-            shutdown_token.cancel();
-            DaemonResponse {
-                status: "ok".to_string(),
-                message: Some("shutting down".to_string()),
-                connections: None,
-            }
+            shared.shutdown.cancel();
+            DaemonResponse::ok("shutting down".into())
         },
+    }
+}
+
+/// Start managing a device and report how the first attempt went. If it fails
+/// the device is not managed.
+async fn connect(config: ConnectionConfig, shared: &Shared) -> DaemonResponse {
+    let (server, busid) = (config.server, config.busid.clone());
+    match shared.add(config).await {
+        Ok(true) => {},
+        Ok(false) => return DaemonResponse::ok(format!("already managing {busid} from {server}")),
+        Err(e) => return DaemonResponse::error(format!("import failed: {e}")),
+    }
+    let same = |c: &ConnectionConfig| c.busid == busid && c.server == server;
+    let status =
+        shared.connections.lock().await.iter().find(|c| same(&c.config)).map(|c| c.monitor.watch());
+    let outcome = match status {
+        Some(mut status) => {
+            let first = status.wait_for(|s| *s != ImportStatus::Connecting).await;
+            first.map(|s| s.clone()).unwrap_or(ImportStatus::Stopped(None))
+        },
+        None => ImportStatus::Stopped(None),
+    };
+    match outcome {
+        ImportStatus::Attached => DaemonResponse::ok(format!("imported {busid} from {server}")),
+        ImportStatus::Retrying(reason) | ImportStatus::Stopped(Some(reason)) => {
+            shared.remove(same).await;
+            DaemonResponse::error(format!("import failed: {reason}"))
+        },
+        ImportStatus::Connecting | ImportStatus::Stopped(None) => {
+            DaemonResponse::error("disconnected before the import finished".into())
+        },
+    }
+}
+
+fn connection_status(connection: &ManagedConnection) -> ConnectionStatus {
+    let (state, error) = match connection.monitor.status() {
+        ImportStatus::Connecting => ("connecting".to_string(), None),
+        ImportStatus::Attached => ("connected".to_string(), None),
+        ImportStatus::Retrying(e) | ImportStatus::Stopped(Some(e)) => {
+            (format!("error: {e}"), Some(e))
+        },
+        ImportStatus::Stopped(None) => ("disconnected".to_string(), None),
+    };
+    ConnectionStatus {
+        server: connection.config.server,
+        busid: connection.config.busid.clone(),
+        state,
+        error,
     }
 }
 

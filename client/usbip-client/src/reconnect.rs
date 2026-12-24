@@ -78,7 +78,7 @@ impl ReconnectConfig {
 
         // Add ±25% jitter
         let jitter_range = capped_secs * 0.25;
-        let jitter = rand::thread_rng().gen_range(-jitter_range..jitter_range);
+        let jitter = rand::thread_rng().gen_range(-jitter_range..=jitter_range);
         let total = (capped_secs + jitter).max(0.1);
 
         Duration::from_secs_f64(total)
@@ -275,6 +275,12 @@ mod tests {
                 "delay for attempt {attempt} must be at least 0.1s"
             );
         }
+    }
+
+    #[test]
+    fn test_zero_initial_delay_is_accepted() {
+        let config = ReconnectConfig { initial_delay_secs: 0, ..ReconnectConfig::default() };
+        assert_eq!(config.delay_for_attempt(0), Duration::from_millis(100));
     }
 
     #[test]

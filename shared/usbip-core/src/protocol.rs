@@ -1,95 +1,89 @@
-//! USB/IP wire protocol constants, header types, and message construction.
+//! USB/IP operation messages: constants, the 8-byte `op_common` header, and
+//! the device records exchanged before a device is attached.
+//!
+//! Layouts follow `Documentation/usb/usbip_protocol.rst`. Messages of the URB
+//! phase (`USBIP_CMD_SUBMIT` and friends) have a different, 48-byte header and
+//! live in [`crate::urb`].
 
-use zerocopy::byteorder::{BigEndian, I32, U16, U32};
+use zerocopy::byteorder::{BigEndian, U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+
+use crate::error::{ErrorKind, UsbIpError, UsbIpResult};
 
 /// Re-export big-endian types for convenience.
 pub type U16BE = U16<BigEndian>;
 pub type U32BE = U32<BigEndian>;
-pub type I32BE = I32<BigEndian>;
 
-// ─── USB/IP Command Codes ────────────────────────────────────────
+// ─── Operation codes ─────────────────────────────────────────────
 
-/// Request device list (client → server).
-pub const OP_REQ_DEVLIST: u16 = 0x8003;
-
-/// Reply with device list (server → client).
+/// Request device list (client to server).
+pub const OP_REQ_DEVLIST: u16 = 0x8005;
+/// Reply with device list (server to client).
 pub const OP_REP_DEVLIST: u16 = 0x0005;
+/// Request to import a device (client to server).
+pub const OP_REQ_IMPORT: u16 = 0x8003;
+/// Reply to import request (server to client).
+pub const OP_REP_IMPORT: u16 = 0x0003;
 
-/// Request to import a device (client → server).
-pub const OP_REQ_IMPORT: u16 = 0x8006;
+/// AnyPlug extension: start an encrypted tunnel (client to server).
+/// Not part of kernel USB/IP; see [`crate::secure`].
+pub const OP_REQ_SECURE: u16 = 0x8F01;
+/// AnyPlug extension: reply to [`OP_REQ_SECURE`].
+pub const OP_REP_SECURE: u16 = 0x0F01;
 
-/// Reply to import request (server → client).
-pub const OP_REP_IMPORT: u16 = 0x0007;
+// ─── Operation status codes (usbip-utils `ST_*`) ─────────────────
 
-/// Submit a URB / transfer request (client → server).
-pub const USBIP_CMD_SUBMIT: u16 = 0x0001;
+pub const STATUS_SUCCESS: u32 = 0;
+/// Device requested for import is not available.
+pub const STATUS_ST_NA: u32 = 1;
+/// Device is already exported to another client.
+pub const STATUS_ST_DEV_BUSY: u32 = 2;
+/// Device is in an error state.
+pub const STATUS_ST_DEV_ERR: u32 = 3;
+/// Device is not present.
+pub const STATUS_ST_NODEV: u32 = 4;
+/// Any other error.
+pub const STATUS_ST_ERROR: u32 = 5;
 
-/// URB completion / unlink (server → client, async).
-pub const USBIP_RET_UNLINK: u16 = 0x0002;
+/// Size of the NUL-padded busid field.
+pub const BUSID_SIZE: usize = 32;
 
-/// URB submission reply (server → client).
-pub const USBIP_RET_SUBMIT: u16 = 0x0003;
+// ─── Wire structs ────────────────────────────────────────────────
 
-// ─── Status Codes ────────────────────────────────────────────────
-
-pub const STATUS_SUCCESS: i32 = 0;
-pub const STATUS_ST_NA: i32 = 1; // device not available
-pub const STATUS_ST_DEV_BUSY: i32 = 2; // device already exported
-pub const STATUS_ST_DEV_ERR: i32 = 3; // device error
-pub const STATUS_ST_NODEV: i32 = 4; // no such device
-pub const STATUS_ST_ERROR: i32 = 5; // generic error
-
-// ─── URB Transfer Flags ──────────────────────────────────────────
-
-pub const URB_SHORT_NOT_OK: u32 = 0x0001;
-pub const URB_ISO_ASAP: u32 = 0x0002;
-pub const URB_NO_TRANSFER_DMA_MAP: u32 = 0x0004;
-pub const URB_ZERO_PACKET: u32 = 0x0040;
-pub const URB_NO_INTERRUPT: u32 = 0x0080;
-pub const URB_FREE_BUFFER: u32 = 0x0100;
-pub const URB_DIR_IN: u32 = 0x0200;
-pub const URB_DIR_OUT: u32 = 0;
-
-// ─── Wire-Format Structs ─────────────────────────────────────────
-
-/// The 8-byte header that starts every USB/IP message.
-#[derive(Debug, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+/// `op_common`: the 8-byte header of every `OP_*` message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoBytes, FromBytes, KnownLayout, Immutable)]
 #[repr(C, packed)]
-pub struct UsbIpHeader {
+pub struct OpCommon {
     pub version: U16BE,
-    pub command: U16BE,
-    pub status: I32BE,
+    pub code: U16BE,
+    pub status: U32BE,
 }
 
-impl UsbIpHeader {
+impl OpCommon {
     pub const SIZE: usize = 8;
 
-    pub fn new(command: u16) -> Self {
-        Self {
-            version: U16BE::new(crate::USBIP_VERSION),
-            command: U16BE::new(command),
-            status: I32BE::new(0),
-        }
+    pub fn new(code: u16) -> Self {
+        Self::with_status(code, STATUS_SUCCESS)
     }
 
-    pub fn with_status(command: u16, status: i32) -> Self {
+    pub fn with_status(code: u16, status: u32) -> Self {
         Self {
             version: U16BE::new(crate::USBIP_VERSION),
-            command: U16BE::new(command),
-            status: I32BE::new(status),
+            code: U16BE::new(code),
+            status: U32BE::new(status),
         }
     }
 }
 
-/// A single device entry in OP_REP_DEVLIST (312 bytes).
+/// The 312-byte device record used by `OP_REP_DEVLIST` and `OP_REP_IMPORT`.
 #[derive(Debug, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 #[repr(C, packed)]
 pub struct UsbIpDeviceEntry {
     pub path: [u8; 256],
-    pub busid: [u8; 32],
+    pub busid: [u8; BUSID_SIZE],
     pub busnum: U32BE,
     pub devnum: U32BE,
+    /// Kernel `enum usb_device_speed`; see [`crate::UsbSpeed`].
     pub speed: U32BE,
     pub id_vendor: U16BE,
     pub id_product: U16BE,
@@ -105,16 +99,24 @@ pub struct UsbIpDeviceEntry {
 impl UsbIpDeviceEntry {
     pub const SIZE: usize = 312;
 
-    /// Read the busid as a string (null-terminated or full buffer).
+    /// Read the busid as a string (NUL-terminated or full buffer).
     pub fn busid_str(&self) -> &str {
-        let end = self.busid.iter().position(|&b| b == 0).unwrap_or(32);
-        core::str::from_utf8(&self.busid[..end]).unwrap_or("???")
+        nul_terminated(&self.busid).unwrap_or("???")
     }
 
     /// Read the path as a string.
     pub fn path_str(&self) -> &str {
-        let end = self.path.iter().position(|&b| b == 0).unwrap_or(256);
-        core::str::from_utf8(&self.path[..end]).unwrap_or("???")
+        nul_terminated(&self.path).unwrap_or("???")
+    }
+
+    /// Set the busid, truncating so that a NUL terminator always remains.
+    pub fn set_busid(&mut self, busid: &str) {
+        fill_nul_padded(&mut self.busid, busid);
+    }
+
+    /// Set the path, truncating so that a NUL terminator always remains.
+    pub fn set_path(&mut self, path: &str) {
+        fill_nul_padded(&mut self.path, path);
     }
 
     pub fn vid(&self) -> u16 {
@@ -126,11 +128,99 @@ impl UsbIpDeviceEntry {
     pub fn speed_val(&self) -> u32 {
         self.speed.get()
     }
+
+    /// The `devid` used in every URB header: `busnum << 16 | devnum`.
+    pub fn devid(&self) -> u32 {
+        (self.busnum.get() << 16) | (self.devnum.get() & 0xffff)
+    }
 }
 
-/// The variable-length portion of OP_REP_IMPORT: device entry + descriptor tree.
+/// The 4-byte interface record that follows each device in `OP_REP_DEVLIST`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoBytes, FromBytes, KnownLayout, Immutable)]
+#[repr(C, packed)]
+pub struct UsbIpInterface {
+    pub class: u8,
+    pub sub_class: u8,
+    pub protocol: u8,
+    pub padding: u8,
+}
+
+impl UsbIpInterface {
+    pub const SIZE: usize = 4;
+
+    pub fn new(class: u8, sub_class: u8, protocol: u8) -> Self {
+        Self { class, sub_class, protocol, padding: 0 }
+    }
+}
+
+/// A device together with its interface records.
 #[derive(Debug, Clone)]
-pub struct UsbIpImportReply {
-    pub device: UsbIpDeviceEntry,
-    pub descriptors: Vec<u8>, // raw USB descriptor tree
+pub struct ExportedDevice {
+    pub entry: UsbIpDeviceEntry,
+    pub interfaces: Vec<UsbIpInterface>,
+}
+
+// ─── Encoding and parsing ────────────────────────────────────────
+
+/// Encode `OP_REP_DEVLIST`.
+///
+/// `bNumInterfaces` is taken from the interface list, so the record count and
+/// the header can never disagree.
+pub fn encode_devlist_reply(devices: &[ExportedDevice]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        OpCommon::SIZE + 4 + devices.len() * (UsbIpDeviceEntry::SIZE + UsbIpInterface::SIZE),
+    );
+    out.extend_from_slice(OpCommon::new(OP_REP_DEVLIST).as_bytes());
+    out.extend_from_slice(&(devices.len() as u32).to_be_bytes());
+    for dev in devices {
+        let interfaces = &dev.interfaces[..dev.interfaces.len().min(u8::MAX as usize)];
+        let mut entry = dev.entry.clone();
+        entry.b_num_interfaces = interfaces.len() as u8;
+        out.extend_from_slice(entry.as_bytes());
+        out.extend_from_slice(interfaces.as_bytes());
+    }
+    out
+}
+
+/// Encode `OP_REQ_IMPORT` for `busid`.
+pub fn encode_import_request(busid: &str) -> UsbIpResult<Vec<u8>> {
+    if busid.is_empty() || busid.len() >= BUSID_SIZE || busid.contains('\0') {
+        return Err(UsbIpError::from(ErrorKind::InvalidMessage(format!(
+            "busid must be 1 to {} bytes, got {busid:?}",
+            BUSID_SIZE - 1
+        ))));
+    }
+    let mut field = [0u8; BUSID_SIZE];
+    fill_nul_padded(&mut field, busid);
+    let mut out = Vec::with_capacity(OpCommon::SIZE + BUSID_SIZE);
+    out.extend_from_slice(OpCommon::new(OP_REQ_IMPORT).as_bytes());
+    out.extend_from_slice(&field);
+    Ok(out)
+}
+
+/// Encode a successful `OP_REP_IMPORT`: header and device record, nothing else.
+///
+/// The importing kernel reads descriptors itself with control transfers, so
+/// any trailing byte here would be misread as the start of a URB reply.
+pub fn encode_import_reply(entry: &UsbIpDeviceEntry) -> Vec<u8> {
+    let mut out = Vec::with_capacity(OpCommon::SIZE + UsbIpDeviceEntry::SIZE);
+    out.extend_from_slice(OpCommon::new(OP_REP_IMPORT).as_bytes());
+    out.extend_from_slice(entry.as_bytes());
+    out
+}
+
+/// Parse a NUL-padded busid field.
+pub fn parse_busid_field(field: &[u8; BUSID_SIZE]) -> Option<&str> {
+    nul_terminated(field).filter(|s| !s.is_empty())
+}
+
+fn nul_terminated(field: &[u8]) -> Option<&str> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    core::str::from_utf8(&field[..end]).ok()
+}
+
+fn fill_nul_padded(field: &mut [u8], value: &str) {
+    let len = value.len().min(field.len() - 1);
+    field.fill(0);
+    field[..len].copy_from_slice(&value.as_bytes()[..len]);
 }

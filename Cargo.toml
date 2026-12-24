@@ -50,5 +50,7 @@ windows-service = "0.8"
 winapi = { version = "0.3", features = ["setupapi", "winusb", "ioapiset", "handleapi", "synchapi", "winbase"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 futures = "0.3"
+socket2 = { version = "0.6", features = ["all"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 chrono = { version = "0.4", features = ["serde"] }
 tower = { version = "0.5", features = ["util"] }

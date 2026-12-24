@@ -17,6 +17,7 @@ uuid.workspace = true
 crossbeam.workspace = true
 rand.workspace = true
 tokio.workspace = true
+socket2.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

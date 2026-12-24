@@ -1,8 +1,7 @@
 //! macOS I/O Kit USB backend.
 //!
-//! Uses Apple's IOKit framework to enumerate USB devices, claim them,
-//! and execute USB transfers.  On non-macOS platforms this module
-//! is replaced by a stub (the `LibusbBackend` via rusb is used instead).
+//! Enumerates USB devices through Apple's IOKit framework. Transfers are not
+//! implemented, so the server uses `LibusbBackend` on macOS as well.
 //!
 //! ## Security
 //!
@@ -19,17 +18,14 @@
 #![allow(dead_code)]
 #![allow(unused_unsafe)]
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use tracing::{debug, warn};
 
-use usbip_core::descriptor::DeviceDescriptor;
-use usbip_core::error::{ErrorKind, UsbIpError, UsbIpResult};
-use usbip_core::protocol::{UsbIpDeviceEntry, U16BE, U32BE};
-use usbip_core::urb::UsbIpCmdSubmit;
+use usbip_core::error::{ErrorKind, UsbIpResult};
+use usbip_core::protocol::{ExportedDevice, UsbIpDeviceEntry, U16BE, U32BE};
 
-use crate::usb_backend::{UrbTransferResult, UsbBackend};
+use crate::usb_backend::{UsbBackend, UsbSession};
 
 // ─── IOKit FFI Declarations ──────────────────────────────────────────────
 
@@ -152,22 +148,8 @@ unsafe fn cfstring_to_string(cf: CFStringRef) -> Option<String> {
 
 // ─── IOKitBackend ────────────────────────────────────────────────────────
 
-/// IOKit-based USB backend for macOS.
-///
-/// Enumerates USB devices via `IOServiceGetMatchingServices` and
-/// performs USB transfers via `IOUSBDeviceInterface`.
-pub struct IokitBackend {
-    /// Claimed device handles keyed by busid.
-    ///
-    /// On macOS, we keep the plugin interface and device interface references
-    /// so we can perform transfers.  For now the state tracks what's claimed.
-    claimed: Mutex<HashMap<String, ClaimedDevice>>,
-}
-
-struct ClaimedDevice {
-    _service: u32,
-    // Future: plugin_interface, device_interface, interface_interface
-}
+/// IOKit-based USB backend for macOS. Lists devices but cannot open them.
+pub struct IokitBackend;
 
 impl IokitBackend {
     /// Create a new IOKit backend.
@@ -175,12 +157,12 @@ impl IokitBackend {
     /// Returns `Err` if IOKit is unavailable (should not happen on macOS).
     pub fn new() -> UsbIpResult<Self> {
         // No explicit init needed — IOKit is always present on macOS.
-        Ok(Self { claimed: Mutex::new(HashMap::new()) })
+        Ok(Self)
     }
 }
 
 impl UsbBackend for IokitBackend {
-    fn list_devices(&self) -> Vec<UsbIpDeviceEntry> {
+    fn list_devices(&self) -> Vec<ExportedDevice> {
         let mut devices = Vec::new();
 
         unsafe {
@@ -214,7 +196,9 @@ impl UsbBackend for IokitBackend {
 
                 let entry = unsafe { enumerate_one_device(service, index) };
                 if let Some(entry) = entry {
-                    devices.push(entry);
+                    // Interface classes are not read; report none.
+                    let entry = UsbIpDeviceEntry { b_num_interfaces: 0, ..entry };
+                    devices.push(ExportedDevice { entry, interfaces: Vec::new() });
                 }
                 index += 1;
 
@@ -227,81 +211,11 @@ impl UsbBackend for IokitBackend {
         devices
     }
 
-    fn get_device_entry(&self, busid: &str) -> Option<UsbIpDeviceEntry> {
-        let _parts: Vec<&str> = busid.split('-').collect();
-        if _parts.len() < 2 {
-            return None;
-        }
-        // Simple linear search through list_devices — caching will be added later.
-        self.list_devices().into_iter().find(|d| d.busid_str() == busid)
-    }
-
-    fn claim_device(&self, busid: &str) -> UsbIpResult<()> {
-        // On macOS, claiming means:
-        // 1. Find the IOUSBDevice service matching the busid
-        // 2. Create a plugin interface
-        // 3. Open the device (which detaches the kernel driver)
-        //
-        // For now we do a lightweight claim: find the service and track it.
-        let service = self.find_service(busid)?;
-
-        let mut claimed = self.claimed.lock().unwrap();
-        claimed.insert(busid.to_string(), ClaimedDevice { _service: service });
-
-        debug!("Claimed device via IOKit: {}", busid);
-        Ok(())
-    }
-
-    fn release_device(&self, busid: &str) -> UsbIpResult<()> {
-        let mut claimed = self.claimed.lock().unwrap();
-        if let Some(_dev) = claimed.remove(busid) {
-            // TODO: Close the IOUSBDeviceInterface
-            debug!("Released device via IOKit: {}", busid);
-        }
-        Ok(())
-    }
-
-    fn get_descriptor_tree(&self, busid: &str) -> UsbIpResult<Vec<u8>> {
-        // Check that device is claimed or exists
-        let _service = self.find_service(busid)?;
-
-        // Build a minimal descriptor tree from IOKit properties.
-        // Full descriptor enumeration requires reading from the
-        // IOUSBDeviceInterface which requires the plugin.
-        // For now, return a minimal device descriptor based on IOKit properties.
-        unsafe { get_descriptor_tree_from_iokit(busid) }
-    }
-
-    fn execute_urb(
-        &self,
-        _busid: &str,
-        _cmd: &UsbIpCmdSubmit,
-        _out_data: &[u8],
-    ) -> UsbIpResult<UrbTransferResult> {
-        // TODO: Full URB execution via IOUSBDeviceInterface ReadPipe/WritePipe.
-        // For the initial implementation, return an error indicating this
-        // is not yet implemented through the IOKit direct path.
-        // The existing rusb-based path works on macOS for now.
-        Err(UsbIpError::from(ErrorKind::NotSupported(
-            "IOKit URB execution not yet implemented — use rusb backend on macOS".into(),
-        )))
-    }
-}
-
-impl IokitBackend {
-    /// Find an IOUSBDevice service by busid string.
-    fn find_service(&self, busid: &str) -> UsbIpResult<u32> {
-        // Parse busid "busnum-devnum" or just the location ID
-        let _parts: Vec<&str> = busid.split('-').collect();
-
-        // In a full implementation, we'd match against the device's
-        // location ID property. For now, just verify the busid format.
-        if busid.contains('-') {
-            // Accept any well-formed busid as valid for lookup
-            Ok(0)
-        } else {
-            Err(UsbIpError::from(ErrorKind::DeviceNotFound(busid.into())))
-        }
+    fn open(&self, _busid: &str) -> UsbIpResult<Arc<dyn UsbSession>> {
+        Err(ErrorKind::NotSupported(
+            "the IOKit backend cannot transfer data; use the libusb backend".into(),
+        )
+        .into())
     }
 }
 
@@ -488,39 +402,6 @@ unsafe fn get_iokit_u32(service: io_service_t, key: &str) -> Option<u32> {
     result
 }
 
-unsafe fn get_descriptor_tree_from_iokit(busid: &str) -> UsbIpResult<Vec<u8>> {
-    // Build a minimal device descriptor from what we can get via IOKit
-    // properties.  A full implementation would use the IOUSBDeviceInterface
-    // to read the raw descriptor data.
-    //
-    // For now this returns a synthetic device descriptor with length=18, type=1.
-    // Real IOKit DeviceDescriptorRead would be used in the full impl.
-    let parts: Vec<&str> = busid.split('-').collect();
-    if parts.len() < 2 {
-        return Err(UsbIpError::from(ErrorKind::DeviceNotFound(busid.into())));
-    }
-
-    // Return a placeholder device descriptor, serialized through core so the
-    // wire layout lives in one place.
-    let placeholder = DeviceDescriptor {
-        b_length: DeviceDescriptor::SIZE as u8,
-        b_descriptor_type: 0x01,
-        bcd_usb: 0x0200, // USB 2.0
-        b_device_class: 0,
-        b_device_sub_class: 0,
-        b_device_protocol: 0,
-        b_max_packet_size0: 64,
-        id_vendor: 0,
-        id_product: 0,
-        bcd_device: 0x0100,
-        i_manufacturer: 0,
-        i_product: 0,
-        i_serial_number: 0,
-        b_num_configurations: 1,
-    };
-    Ok(placeholder.to_bytes().to_vec())
-}
-
 // CFNumber types (from CFNumber.h)
 const kCFNumberSInt8Type: u32 = 1;
 const kCFNumberSInt16Type: u32 = 2;
@@ -555,12 +436,5 @@ mod tests {
     fn test_iokit_implements_backend_trait() {
         fn assert_backend<T: UsbBackend>() {}
         assert_backend::<IokitBackend>();
-    }
-
-    /// Release of an unclaimed device is safe.
-    #[test]
-    fn test_iokit_release_unclaimed() {
-        let backend = IokitBackend::new().unwrap();
-        assert!(backend.release_device("1-1").is_ok());
     }
 }
