@@ -316,3 +316,22 @@ async fn record_without_content_is_rejected() {
     let wire = [0, 16].to_vec();
     assert_eq!(read_records(server, wire).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
+
+/// What encryption itself costs, without the way through another process. Run
+/// with `cargo test --release -p usbip-core cost_of -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn cost_of_a_record() {
+    const COUNT: u32 = 200_000;
+    let (mut client, mut server) = tunnel().await;
+    for size in [56, 16 * 1024] {
+        let (data, mut wire, mut plain) = (vec![7u8; size], Vec::new(), vec![0u8; size + TAG_SIZE]);
+        let start = std::time::Instant::now();
+        for _ in 0..COUNT {
+            wire.clear();
+            client.send.seal(&data, &mut wire).unwrap();
+            server.receive.open_into(&wire[LENGTH_SIZE..], &mut plain).unwrap();
+        }
+        println!("{size} bytes, sealed and opened: {:?}", start.elapsed() / COUNT);
+    }
+}

@@ -25,7 +25,7 @@ struct Port {
     stream: AttachStream,
     devid: u32,
     attached: Arc<AtomicBool>,
-    replies: mpsc::Receiver<(u32, Vec<u8>)>,
+    replies: Arc<Mutex<mpsc::Receiver<(u32, Vec<u8>)>>>,
 }
 
 impl FakeKernel {
@@ -49,8 +49,11 @@ impl FakeKernel {
     }
 
     pub fn reply(&self) -> (u32, Vec<u8>) {
-        let ports = self.ports.lock().unwrap();
-        ports.last().unwrap().replies.recv_timeout(Duration::from_secs(5)).unwrap()
+        // Not while holding `ports`, for which the client's monitor would wait
+        // on a thread that may have to relay the reply.
+        let replies = self.ports.lock().unwrap().last().unwrap().replies.clone();
+        let replies = replies.lock().unwrap();
+        replies.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
     /// Cut the connection of the most recent port.
@@ -97,7 +100,7 @@ impl VhciBackend for FakeKernel {
         });
         let mut ports = self.ports.lock().unwrap();
         let devid = entry.devid();
-        ports.push(Port { stream, devid, attached, replies });
+        ports.push(Port { stream, devid, attached, replies: Arc::new(Mutex::new(replies)) });
         Ok(VhciPort { port: ports.len() as u32 - 1, devid })
     }
 
