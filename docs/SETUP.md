@@ -202,7 +202,7 @@ sudo usbip-server --allow 046d:c261
 
 ### Why root
 
-Devices that macOS has a driver for, such as keyboards, mice, game controllers, disks and serial adapters, have to be taken away from that driver. macOS allows this to root only, or to a program signed with the entitlement `com.apple.vm.device-access`, which Apple grants on request. Without root, only devices that no driver uses can be shared, and importing others fails with a hint saying so.
+Devices that macOS has a driver for, such as keyboards, mice, game controllers, disks and serial adapters, have to be taken away from that driver. macOS allows this to root, or to a program signed with the entitlement `com.apple.vm.device-access`, which Apple [intends for virtual machine apps in the Mac App Store](https://developer.apple.com/forums/thread/857175). A background service running as root is what Apple recommends for everybody else. Without root, only devices that no driver uses can be shared, and importing others fails with a hint saying so.
 
 While a device is imported:
 
@@ -240,6 +240,33 @@ If the macOS firewall is on, allow incoming connections for `usbip-server` in *S
 ### Known limits
 
 If the importing computer cancels one of several transfers waiting on the same endpoint, macOS cancels all of them. Drivers normally cancel all of them anyway.
+
+---
+
+## macOS Client Setup
+
+> Experimental. The client has never run on a Mac: it was only type-checked and tested in parts on Linux.
+
+Using remote devices on a Mac needs a build signed with an entitlement that Apple grants to individual developers. **A build you make yourself, or without it, cannot attach devices.** It says so when you try:
+
+```
+Not supported: this build of AnyPlug cannot attach devices. macOS allows that only to programs
+signed with the entitlement com.apple.developer.usb.host-controller-interface, ...
+```
+
+Listing and discovering devices, and [sharing the devices of the Mac](#macos-server-setup), work without it.
+
+Not supported in any build: audio devices, webcams and others with isochronous transfers. Disks that offer only UAS will not work either. Resetting a device from macOS does not reset the remote device.
+
+### Signing a build (maintainers)
+
+1. Join the Apple Developer Program.
+2. Request the entitlement. It is not in the developer portal. [Apple's instructions](https://developer.apple.com/forums/thread/802495) are to file a report in [Feedback Assistant](https://feedbackassistant.apple.com): platform *macOS*, title `Request for Entitlement - com.apple.developer.usb.host-controller-interface`, problem area *USB*, type *Other Bug*. Describe the planned use, with your team ID, an overview of the product, and links to its web page.
+3. Register the App ID `io.github.stanvx.anyplug.client`, and create a Developer ID provisioning profile for it that includes the entitlement.
+4. On a Mac, run `macos/package-client.sh TEAM_ID "Developer ID Application: ..." path/to/profile`, then notarize `target/AnyPlugClient.app`.
+5. Run `target/AnyPlugClient.app/Contents/MacOS/usbip-client connect <server> <busid>`.
+
+To try the client before Apple answers, use a **spare** Mac with [system integrity protection turned off](https://developer.apple.com/documentation/security/disabling-and-enabling-system-integrity-protection), and run it as root. Other projects report that this works. Turn the protection on again afterwards.
 
 ---
 
