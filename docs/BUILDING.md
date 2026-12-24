@@ -129,7 +129,7 @@ anyplug/
 │           ├── lib.rs           # USBIP_PORT, MAX_MESSAGE_SIZE, speed enum
 │           ├── protocol.rs     # Wire-format USB/IP headers
 │           ├── urb.rs          # URB types, buffer pooling
-│           ├── crypto.rs       # AES-256-GCM, X25519 ECDH
+│           ├── secure.rs       # Pairing and encrypted sessions (Noise)
 │           └── error.rs        # Error types
 ├── server/
 │   └── usbip-server/           # USB/IP server binary
@@ -172,7 +172,7 @@ anyplug/
 
 ```
 usbip-core           (shared protocol types — no platform deps)
-├── ring             (AES-256-GCM, X25519)
+├── snow, ring       (Noise handshake, AES-256-GCM)
 ├── zerocopy         (safe transmutation for wire types)
 ├── byteorder        (big-endian types)
 ├── crc32fast        (CRC-32 for descriptor verification)
@@ -233,15 +233,6 @@ The `usbip-core` crate has comprehensive tests:
 
 ```bash
 cargo test --release -p usbip-core
-
-# Running tests (output):
-#   test crypto::tests::test_keypair_generation ... ok
-#   test crypto::tests::test_ecdh_agreement ... ok
-#   test crypto::tests::test_encrypt_decrypt ... ok
-#   test crypto::tests::test_hex_roundtrip ... ok
-#   test crypto::tests::test_derive_session_key_hex ... ok
-#   test crypto::tests::test_usbip_message_encrypt_decrypt ... ok
-#   test crypto::tests::test_x25519_test_vector ... ok
 ```
 
 ### Build a Specific Crate

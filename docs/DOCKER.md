@@ -17,19 +17,18 @@ docker run -d \
   --network host \
   --privileged \
   -v /dev/bus/usb:/dev/bus/usb \
-  -p 3240:3240 \
+  -v anyplug-state:/var/lib/anyplug \
   ghcr.io/stanvx/anyplug-server:latest
 
-# With environment variables
+# With server options, which replace the default ones
 docker run -d \
   --name anyplug-server \
   --network host \
   --privileged \
   -v /dev/bus/usb:/dev/bus/usb \
-  -e USBIP_ALLOWED_DEVICES="046d:c261,046d:c29b" \
-  -e USBIP_ENCRYPTION=true \
-  -p 3240:3240 \
-  ghcr.io/stanvx/anyplug-server:latest
+  -v anyplug-state:/var/lib/anyplug \
+  ghcr.io/stanvx/anyplug-server:latest \
+  --bind 0.0.0.0 --allow 046d:c261 --allow 046d:c29b
 ```
 
 ## Docker Compose
@@ -38,37 +37,28 @@ docker run -d \
 docker-compose up -d
 ```
 
-Edit `docker-compose.yml` to set allowed devices or enable encryption.
+Set `command:` in `docker-compose.yml` to change the server's options.
+
+## Pairing
+
+Only paired clients can use the devices. Show a code, and enter it on the client within 5 minutes:
+
+```bash
+docker exec anyplug-server usbip-server pair
+usbip-client pair <host> XXXX-XXXX-XXXX
+```
+
+`docker exec anyplug-server usbip-server clients` lists them and `... revoke NAME` removes one. The volume at `/var/lib/anyplug` holds the server's identity and the paired clients. Without it every new container has to be paired again.
+
+The `usbip` tool of the kernel and the Android app cannot pair yet. `--allow-unpaired` serves them, and everybody else who can reach the port.
+
+## REST API and web console
+
+Add `--api-port 3241` to the options. The API then listens on 127.0.0.1 of the host (with host networking), and `docker exec anyplug-server usbip-server token` prints its token. To set the token yourself, pass `ANYPLUG_API_TOKEN` (at least 16 characters). See [PORTS.md](api/PORTS.md#api-port-3241).
 
 ## Configuration
 
-The server reads configuration from these sources (highest priority first):
-
-1. **Environment variables**
-2. **Mounted config file** (`/etc/anyplug/config.toml`)
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `USBIP_BIND_ADDRESS` | `0.0.0.0` | Address to bind the server socket |
-| `USBIP_PORT` | `3240` | TCP port for USB/IP traffic — see [PORTS.md](../docs/api/PORTS.md) for the full port model |
-| `USBIP_ALLOWED_DEVICES` | (empty — allow all) | Comma-separated VID:PID pairs |
-| `USBIP_ENCRYPTION` | `false` | Enable AES-256-GCM encryption |
-
-### Config File
-
-When mounting a `config.toml` at `/etc/anyplug/config.toml`:
-
-```toml
-bind_address = "0.0.0.0"
-port = 3240
-encryption_enabled = false
-
-[[allowed_vid_pid]]
-vid = 0x046d
-pid = 0xc261
-```
+The server is configured with command line options only, see `docker run --rm ghcr.io/stanvx/anyplug-server:latest --help`.
 
 ## Building Locally
 
@@ -98,6 +88,7 @@ docker run -d \
   --network host \
   --privileged \
   -v /dev/bus/usb:/dev/bus/usb \
+  -v anyplug-state:/var/lib/anyplug \
   ghcr.io/stanvx/anyplug-server:latest
 ```
 
@@ -120,6 +111,7 @@ docker run -d \
   --network host \
   --privileged \
   -v /dev/bus/usb:/dev/bus/usb \
+  -v anyplug-state:/var/lib/anyplug \
   --restart unless-stopped \
   ghcr.io/stanvx/anyplug-server:latest
 ```

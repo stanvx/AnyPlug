@@ -47,7 +47,7 @@ Open the app on both — auto-discovery via mDNS. Tap the device on TV to connec
 - **True USB passthrough** — not HID emulation. FFB, gamepad rumble, pedals all work.
 - **USB/IP protocol** — same as Linux kernel, battle-tested since 2008.
 - **mDNS discovery** — no IP config needed, devices find each other.
-- **AES-256-GCM encryption** — optional, for untrusted networks.
+- **Pairing and encryption** — only computers you paired once can use a device, over an encrypted connection ([setup](docs/SETUP.md#pairing)).
 - **Sub-1ms per-URB latency** on Ethernet, 2-5ms on Wi-Fi 6.
 - **Service mode** — runs headless, survives reboots.
 - **Android TV UI** — D-pad navigable, remote-friendly.

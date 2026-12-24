@@ -39,17 +39,20 @@ All integers are big-endian. The contents of USB transfers, including the
 | 0x0005 | `OP_REP_DEVLIST` |
 | 0x8003 | `OP_REQ_IMPORT`  |
 | 0x0003 | `OP_REP_IMPORT`  |
-| 0x8F01 | `OP_REQ_SECURE` (extension, section 5) |
-| 0x0F01 | `OP_REP_SECURE` (extension, section 5) |
+| 0x8F02 | `OP_REQ_SESSION` (extension, section 5) |
+| 0x0F02 | `OP_REP_SESSION` (extension, section 5) |
+| 0x8F03 | `OP_REQ_PAIR` (extension, section 5) |
+| 0x0F03 | `OP_REP_PAIR` (extension, section 5) |
+| 0x8F01, 0x0F01 | encryption of AnyPlug up to 0.5, unauthenticated; always refused with status 1 |
 
 | Status | Name          | Sent by the AnyPlug server when                         |
 |--------|---------------|---------------------------------------------------------|
 | 0      | `ST_OK`       | success                                                 |
-| 1      | `ST_NA`       | the server only accepts encrypted clients               |
+| 1      | `ST_NA`       | the client is not paired (section 5), or no pairing code is active |
 | 2      | `ST_DEV_BUSY` | another client or a local program uses the device       |
 | 3      | `ST_DEV_ERR`  | the device could not be opened or claimed               |
 | 4      | `ST_NODEV`    | no such device, or the allowlist hides it               |
-| 5      | `ST_ERROR`    | never                                                   |
+| 5      | `ST_ERROR`    | the pairing code is wrong                               |
 
 ### 2.2 Device record (312 bytes)
 
@@ -186,39 +189,127 @@ says where they belong in the buffer.
 - When a connection ends, all URBs are cancelled, the interfaces released, and
   the original drivers reattached before the device can be imported again.
 
-## 5. Encryption (AnyPlug extension)
+## 5. Pairing and sessions (AnyPlug extension)
 
-The kernel's `usbip` tool does not support this. A client that wants encryption
-starts the connection with it, before any other request:
+The kernel's `usbip` tool does not support this. A server answers requests of
+sections 2 to 4 that arrive outside a session with status 1, unless it runs
+with `--allow-unpaired`. The reasons for the design are in
+[ADR 0007](docs/adr/0007-pairing.md).
+
+Every installation has a permanent X25519 key pair, its identity. Pairing makes
+two installations remember each other's public key; a session proves both keys
+and encrypts what follows. Both use the
+[Noise Protocol Framework](https://noiseprotocol.org/noise.html), revision 34:
+
+| | Noise protocol name | Request, reply |
+|---|---|---|
+| Session | `Noise_XX_25519_AESGCM_SHA256` | 0x8F02, 0x0F02 |
+| Pairing | `Noise_XXpsk3_25519_AESGCM_SHA256` | 0x8F03, 0x0F03 |
+
+The client is the initiator, the static keys are the identities. The prologue
+is the 16 ASCII bytes `AnyPlug USB/IP 1` followed by the 8 bytes of the
+client's request header.
+
+### 5.1 Handshake
+
+It takes the place of the first request on a connection. `len` is 2 bytes, big
+endian, and counts the Noise message after it, at most 1024 bytes.
 
 ```
-client -> server   op_common(OP_REQ_SECURE)            X25519 public key (32)
-server -> client   op_common(OP_REP_SECURE, status 0)  X25519 public key (32)
+client -> server   op_common(request, status 0)   len   message 1 (e)
+server -> client   op_common(reply, status)                             then, if status is 0:
+                                                  len   message 2 (e, ee, s, es)
+client -> server                                  len   message 3 (s, se [, psk] + payload)
 ```
 
-Everything after that, in both directions, is sent as records:
+Messages 1 and 2 have an empty payload, except that Noise adds a tag to it. They
+are 32 and 96 bytes long in a session, and 48 and 96 bytes in pairing, where
+Noise encrypts the first payload as well. The client must check the server's
+static key from message 2 before it sends message 3, which reveals its own.
+
+### 5.2 Records
+
+After the handshake, each direction has the key that Noise's `Split()` gives it
+(the first one for client to server). Data is sent as records:
 
 ```
-length (4)   ciphertext (length - 16)   tag (16)
+len (2, big endian)   ciphertext (len - 16)   tag (16)
 ```
 
-`length` counts the ciphertext and the tag. The plaintext of all records, put
-together, is the ordinary protocol of sections 2 to 4; records need not align
-with messages. A record holds at most 64 KiB of plaintext.
+- AES-256-GCM without associated data.
+- The nonce is 4 zero bytes and a 64-bit big-endian counter, as Noise specifies
+  for AESGCM. It starts at 0 for each direction, grows by one per record, and is
+  not sent. Replayed, reordered or missing records therefore fail; the receiver
+  closes the connection.
+- 1 to 65519 bytes of plaintext. A record without plaintext is an error.
+- The plaintexts of all records in one direction form a byte stream. Records
+  need not align with messages. In the URB phase a sender should put header and
+  data of an URB into one record, and one write.
+- There is no closing record. The end of the connection inside a URB is an
+  error, and between URBs it is not proven to come from the peer.
 
-- **Keys**: ephemeral X25519, then HKDF-SHA256 over the shared secret and both
-  public keys. Each direction has its own AES-256-GCM key.
-- **Nonces**: a 64-bit counter per direction, starting at zero and never sent.
-  Neither key is ever used twice with the same nonce, and replayed, reordered
-  or missing records fail authentication.
-- The length field is authenticated as associated data.
+### 5.3 Session
 
-A server started with `--encrypt` refuses unencrypted requests with status 1.
-Without it, clients may still choose encryption.
+The payload of message 3 is one byte, the mode:
 
-**The key exchange is not authenticated.** It protects against eavesdropping,
-but an attacker who can modify traffic can sit in the middle unnoticed. Device
-pairing, which would close this gap, does not exist yet. On untrusted networks
-use a VPN or a similar authenticated channel.
+| Mode | Meaning |
+|---|---|
+| 0 | everything is sent in records |
+| 1 | authenticated only: after a successful `OP_REP_IMPORT`, itself in records, both directions continue with plain URBs as in section 3 |
 
-Compression is not implemented.
+The first record of the server holds one byte, the verdict. Any but 0 ends the
+connection:
+
+| Verdict | Meaning |
+|---|---|
+| 0 | accepted |
+| 1 | this client is not paired |
+| 2 | the server does not offer mode 1 (`--allow-plaintext`) |
+
+Then the operation phase of section 2 follows, in records.
+
+**Mode 1 protects the import, not the device.** Both sides know whom they
+connected to and that the bus ID was not altered. After that, somebody on the
+path can read and change the USB traffic or take over the connection. It exists
+for networks that authenticate and encrypt by themselves, such as Tailscale.
+
+A client that wants mode 0 must not fall back to an unprotected connection
+because a server refuses the session: an attacker can produce that reply.
+AnyPlug's client never does so at an address where it has met a paired server.
+
+### 5.4 Pairing
+
+A server refuses `OP_REQ_PAIR` with status 1 while no code is active. The
+payload of message 3 is the client's name (UTF-8, for display only). Then:
+
+```
+server -> client   op_common(OP_REP_PAIR, status 0)   one record: the server's name (UTF-8)
+server -> client   op_common(OP_REP_PAIR, status 5)   wrong code
+```
+
+The client may remember the server only after it has decrypted that record,
+which proves that the server knows the code too. The status is not protected,
+so somebody on the path can make pairing fail, but not succeed.
+
+The code is 12 symbols of Crockford's base 32 alphabet
+(`0123456789ABCDEFGHJKMNPQRSTVWXYZ`), 60 random bits, shown as
+`7K2M-Q9XD-4HVT`. To read input: remove spaces and hyphens, change it to upper
+case, `O` to `0`, `I` and `L` to `1`. The PSK is
+
+```
+PBKDF2-HMAC-SHA256(password = the 12 symbols in ASCII, salt = "AnyPlug pairing 1",
+                   iterations = 100000, length = 32)
+```
+
+Test vector: `7K2M-Q9XD-4HVT` gives
+`449e5ee70aa8eb1a707b07e082e27ad33e6360d39f13ddbf03a2e162ff15354d`.
+
+A code works once, for 5 minutes unless the user chose another time (at most
+60), and not after 5 wrong attempts from any client together.
+
+### 5.5 Implementing it on Android
+
+AES-GCM, HMAC-SHA256, SHA-256 and PBKDF2 (`PBKDF2WithHmacSHA256`) are part of
+the platform from API 26. X25519 is missing on
+older versions; BouncyCastle and Tink provide it. The other way is to call `usbip_core::secure` through the
+existing JNI crate, which avoids a second implementation of Noise.

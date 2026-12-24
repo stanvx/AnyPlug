@@ -14,7 +14,8 @@ Complete setup instructions for the USB/IP passthrough system on Linux, Windows,
 - [Windows Server Setup](#windows-server-setup)
 - [Windows Client Setup](#windows-client-setup)
 - [Android Setup](#android-setup)
-- [Encryption Setup](#encryption-setup)
+- [Pairing](#pairing)
+- [Web console and REST API](#web-console-and-rest-api)
 - [mDNS Discovery](#mdns-discovery)
 - [Verification](#verification)
 
@@ -51,11 +52,11 @@ sudo usbip-server
 # Export specific devices only (recommended)
 sudo usbip-server --allow 046d:c261 --allow 046d:c262
 
-# With encryption
-sudo usbip-server --encrypt
-
 # Custom port
-sudo usbip-server --port 3241
+sudo usbip-server --port 3250
+
+# Allow a client to use the devices, see Pairing
+sudo usbip-server pair
 
 # List exportable devices without starting server
 usbip-server list
@@ -95,6 +96,7 @@ Then `sudo systemctl daemon-reload && sudo systemctl enable --now usbip-server`.
 ```bash
 sudo modprobe vhci-hcd
 echo "vhci-hcd" | sudo tee -a /etc/modules
+sudo usbip-client pair 192.168.1.100   # once, see Pairing
 sudo usbip-client connect 192.168.1.100:3240 1-1
 lsusb && dmesg | tail -20  # verify
 ```
@@ -144,11 +146,11 @@ Windows asks whether to allow AnyPlug through the firewall; allow it for private
 If installed with the installer, right-click **Install Service** in the start menu and choose *Run as administrator*. By hand, in an elevated Command Prompt:
 
 ```bat
-sc create AnyPlug binPath= "\"C:\Program Files\AnyPlug\anyplug.exe\" serve --service --no-confirm --allow 046d:c261" start= auto
+sc create AnyPlug binPath= "\"C:\Program Files\AnyPlug\anyplug.exe\" serve --service --allow 046d:c261" start= auto
 sc start AnyPlug
 ```
 
-Without `--allow` the service shares every device that uses WinUSB. `sc stop AnyPlug` ends all sessions and gives the devices back.
+Only paired computers can use the devices. Run `anyplug.exe pair --service` as administrator to pair one with the service. Without `--allow` the service shares every device that uses WinUSB. `sc stop AnyPlug` ends all sessions and gives the devices back.
 
 ---
 
@@ -170,14 +172,14 @@ Its layout changes between releases, so AnyPlug refuses older versions. The rele
 In the window: enter the server address, click **List devices**, then **Connect**. Or on the command line:
 
 ```powershell
+anyplug.exe pair-with 192.168.1.100 XXXX-XXXX-XXXX
 anyplug.exe list 192.168.1.100
 anyplug.exe connect 192.168.1.100 --busid 1-1
-anyplug.exe connect 192.168.1.100 --busid 1-1 --encrypt
 ```
 
 The port defaults to 3240. No administrator rights are needed. Closing the window, or Ctrl+C, disconnects the device.
 
-The driver connects to the server by itself, so without encryption no traffic passes through AnyPlug. With `--encrypt` the driver connects to AnyPlug on this PC, which adds a little latency, and the driver's own tools show the device at `127.0.0.1` with a random bus ID.
+With an unpaired server the driver connects by itself, and no traffic passes through AnyPlug. With a paired one the driver connects to AnyPlug on this PC, which adds a little latency, and the driver's own tools show the device at `127.0.0.1` with a random bus ID.
 
 If AnyPlug is killed instead of closed, an unencrypted device stays connected. Connect it again in AnyPlug to take it over, or run `usbip detach --all` from usbip-win2.
 
@@ -219,26 +221,63 @@ This needs root and a kernel with `vhci-hcd`, and is experimental. Other devices
 
 ---
 
-## Encryption Setup
+## Pairing
 
-Uses AES-256-GCM with X25519 ECDH key exchange.
+Whoever can import a keyboard can read what is typed on it, and whoever can import a drive can write to it. A server therefore serves only computers that were paired with it once.
 
-### Server
-
-```bash
-usbip-server --encrypt
-# Output shows public key: [INFO] Server public key: a1b2c3d4e5f6...
-```
-
-### Client
+On the server, as the user who runs it:
 
 ```bash
-usbip-client --connect 192.168.1.100:3240 --encrypt
-# Or pin a known server public key:
-usbip-client --connect 192.168.1.100:3240 --encrypt --server-public-key a1b2c3d4e5f6...
+sudo usbip-server pair
+# Pairing code: 7K2M-Q9XD-4HVT
 ```
 
-**How it works:** Server generates X25519 keypair on startup. Client connects, receives server's public key. Both derive shared AES-256-GCM key via ECDH. Each message encrypted with random nonce; 8-byte USB/IP header used as AAD. ~3-8% overhead on fast connections ([PERFORMANCE.md](PERFORMANCE.md)).
+On the client, within 5 minutes:
+
+```bash
+sudo usbip-client pair 192.168.1.100 7K2M-Q9XD-4HVT
+```
+
+Pair as the user who will connect; `connect` needs root on Linux. On Windows use "Pair" in the window, or `anyplug.exe pair` and `anyplug.exe pair-with HOST CODE`. In a container use `docker exec anyplug-server usbip-server pair`.
+
+| | Server | Client |
+|---|---|---|
+| Show paired computers | `usbip-server clients` | `usbip-client servers` |
+| Remove one | `usbip-server revoke NAME` | `usbip-client unpair NAME` |
+
+Revoking ends the client's running sessions within a second or so. The same rules apply to clients on the server itself: `localhost` is not trusted, since every program and user of the machine can use it.
+
+Paired connections are encrypted (AES-256-GCM). `--encrypt` on the client makes it fail instead of using an unpaired server.
+
+### Clients that cannot pair
+
+The kernel's `usbip` tool, the AnyPlug Android app and older versions cannot pair. For them:
+
+```bash
+sudo usbip-server --allow-unpaired
+```
+
+Then **everybody** who can reach the port can use the devices, without encryption. Combine it with `--allow`, `--bind` or `--tailscale` and a firewall. `--no-confirm` is the old name of this option.
+
+### Without encryption on protected networks
+
+`usbip-server --allow-plaintext` lets a paired client use `usbip-client connect --plaintext`. Both sides are still authenticated at the start, but then the USB data is sent as it is, which saves the latency of the relay ([PERFORMANCE.md](PERFORMANCE.md#encryption)). Anybody on the path can read it, change it or take over the connection, so use it only within Tailscale or another protected network.
+
+### Files
+
+The identity key and the paired computers are in `/var/lib/anyplug` (root on Linux), `/Library/Application Support/AnyPlug` (root on macOS), `~/.config/anyplug` (other users) or `%APPDATA%\anyplug` (Windows). `ANYPLUG_STATE_DIR` selects another folder. Only the owner can read them; whoever has a copy can pose as this computer.
+
+---
+
+## Web console and REST API
+
+`usbip-server --api-port` starts the REST API on `127.0.0.1:3241`. Everything but `GET /api/health` needs the token that `usbip-server token` prints (run it as the user who runs the server; `--renew` replaces it). The web console asks for it and keeps it until the tab is closed. The server has to know the address the console is loaded from:
+
+```bash
+usbip-server --api-port --api-allow-origin http://localhost:3000
+```
+
+See [api/PORTS.md](api/PORTS.md) before opening the API to a network.
 
 ---
 

@@ -62,7 +62,7 @@ then the proposed solution. Reference a roadmap milestone if applicable.
 
 **Do not** open a public issue. Use [`SECURITY.md`](SECURITY.md) for the
 private reporting channel (GitHub Security Advisories). Crypto issues
-(AES-256-GCM, X25519, HKDF) are highest priority and triaged quickly.
+(pairing, Noise sessions, AES-256-GCM) are highest priority and triaged quickly.
 
 ---
 

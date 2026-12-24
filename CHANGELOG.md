@@ -5,6 +5,33 @@ All notable changes to AnyPlug are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking: only paired clients may list or import devices.** Pair once with
+  `usbip-server pair` and `usbip-client pair HOST CODE`, or in the Windows app.
+  Paired sessions are authenticated and encrypted. The kernel's `usbip` tool, the
+  Android app and older versions need a server with `--allow-unpaired`.
+- **Breaking: the REST API needs a token** (`usbip-server token`), listens on
+  127.0.0.1 unless `--api-bind` is given, and refuses web pages of other origins
+  unless `--api-allow-origin` names them. The web console asks for the token.
+- The encryption of earlier versions, whose key exchange was not authenticated,
+  is no longer accepted. `--encrypt` now requires pairing.
+- mDNS announcements list devices only with `--allow-unpaired`.
+- Containers keep their state in the volume `/var/lib/anyplug`.
+
+### Deprecated
+
+- `--no-confirm`, now another name for `--allow-unpaired`.
+
+### Added
+
+- `usbip-server clients`, `revoke` and `token`; `usbip-client servers` and
+  `unpair`.
+- `--allow-plaintext` and `--plaintext`: authenticated but unencrypted import for
+  networks that are protected otherwise.
+
 ## [0.5.0] - 2026-06-21
 
 This release is the first to ship the **Web Console**, the **Server HTTP API**,

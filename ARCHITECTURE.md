@@ -242,18 +242,12 @@ client-level code.
 bind_address = "0.0.0.0"
 port = 3240
 allowed_devices = ["1d6b:0104"]  # Linux Foundation HID keyboard (example — any VID:PID works)
-require_confirmation = true
 
 [client]
 discovery = "mdns"              # "mdns" | "manual"
 connection_timeout_secs = 10
 reconnect_attempts = 3
 reconnect_delay_ms = 1000
-
-[encryption]
-enabled = true
-# psk = "auto"                  # "auto" (QR code) | "file:/path" | hex string
-key_derivation = "hkdf-sha256"
 
 [performance]
 urb_pool_size = 64              # pre-allocated URB buffers
