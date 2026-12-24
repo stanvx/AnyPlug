@@ -4,6 +4,7 @@
 //! with Unix domain socket control.
 
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use std::path::PathBuf;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
