@@ -150,7 +150,10 @@ async fn idle_rate_repeats_the_report() {
     // A repeat that fell due before that may still come.
     let mut seqnum = 10;
     client.submit(&submit_in(seqnum, 1, 16), &[]).await;
-    if tokio::time::timeout(Duration::from_millis(50), client.stream.readable()).await.is_ok() {
+    // Not `readable()`, which may also succeed without any data.
+    let mut first = [0];
+    let reply = client.stream.peek(&mut first);
+    if tokio::time::timeout(Duration::from_millis(50), reply).await.is_ok() {
         client.submit_reply().await;
         seqnum += 1;
         client.submit(&submit_in(seqnum, 1, 16), &[]).await;
