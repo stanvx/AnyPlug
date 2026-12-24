@@ -118,6 +118,26 @@ class VerifierTest(unittest.TestCase):
                 self.assertEqual(self.verdict(), 1)
                 self.assertIn(line, self.output)
 
+    def write_latency(self, rows):
+        self.expected.write_text("alpha\nbeta\nlatency_against_reference\n")
+        self.write_results([(t, "pass") for t in ("alpha", "beta", "latency_against_reference")])
+        lines = [json.dumps({"path": p, "kind": k, "p50_us": us}) for p, k, us in rows]
+        (self.results / "latency.jsonl").write_text("\n".join(lines) + "\n")
+
+    def test_latency_is_compared_with_the_reference(self):
+        reference = [("reference", "input", 2000), ("reference", "roundtrip", 4000)]
+        self.write_latency([*reference, ("anyplug", "input", 2500), ("anyplug", "roundtrip", 5000)])
+        self.assertEqual(self.verdict(), 0)
+        self.write_latency([*reference, ("anyplug", "input", 2500), ("anyplug", "roundtrip", 9000)])
+        self.assertEqual(self.verdict(), 1)
+        self.assertIn("roundtrip latency is 2.25 times", self.output)
+
+    def test_missing_latency_is_a_failure(self):
+        self.write_latency([("anyplug", "input", 2500), ("anyplug", "roundtrip", 5000)])
+        self.assertEqual(self.verdict(), 1)
+        self.write_latency([])
+        self.assertEqual(self.verdict(), 1)
+
 
 class SuiteRunnerTest(unittest.TestCase):
     """run-suite.sh, run on the host with a made-up suite."""

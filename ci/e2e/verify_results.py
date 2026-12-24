@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -19,6 +20,15 @@ KERNEL_PROBLEMS = re.compile(
     r"|Call Trace:|soft lockup|hard LOCKUP|rcu.*detected stalls"
     r"|blocked for more than \d+ seconds|list_(?:add|del) corruption"
 )
+# The test that measures AnyPlug and the reference in one boot, and how much
+# longer than the reference AnyPlug may take (ratio of the median latencies).
+# Emulated without KVM, 28 rounds of 300 samples gave ratios of 1.0 to 1.34,
+# and up to 1.53 for the server before its write path was reworked. 2.0 leaves
+# room for busy runners and still catches what matters: a delayed or batched
+# reply. Absolute numbers depend on the host and
+# are not checked.
+LATENCY_TEST = "latency_against_reference"
+LATENCY_LIMIT = 2.0
 SERIAL_TAIL_LINES = 3000
 SUMMARY_TAIL_LINES = 80
 
@@ -46,6 +56,27 @@ def read_jsonl(path, problems, required=True):
         else:
             problems.append(f"{path.name}:{number} is not a JSON object: {line[:120]}")
     return rows
+
+
+def latency_problems(latency):
+    """Compare AnyPlug with the reference implementation of the same run."""
+    problems = []
+    for kind in ("input", "roundtrip"):
+        medians = {}
+        for path in ("anyplug", "reference"):
+            values = [r.get("p50_us") for r in latency
+                      if r.get("path") == path and r.get("kind") == kind]
+            if not values or not all(isinstance(v, int) and v > 0 for v in values):
+                problems.append(f"no usable {kind} latency for {path}")
+            else:
+                medians[path] = statistics.median(values)
+        if len(medians) == 2:
+            ratio = medians["anyplug"] / medians["reference"]
+            print(f"latency, {kind}: {ratio:.2f} times the reference (limit {LATENCY_LIMIT})")
+            if ratio > LATENCY_LIMIT:
+                problems.append(f"{kind} latency is {ratio:.2f} times the reference, "
+                                f"more than {LATENCY_LIMIT}")
+    return problems
 
 
 def judge(expected, results_dir, vm_status):
@@ -82,6 +113,9 @@ def judge(expected, results_dir, vm_status):
             problems.append(f"{name}: not an expected test: {detail}")
             rows.append((name, "UNEXPECTED", row.get("duration_ms", 0), detail))
 
+    if LATENCY_TEST in expected:
+        problems += latency_problems(latency)
+
     serial = results_dir / "serial.log"
     text = serial.read_text(errors="replace") if serial.is_file() else ""
     if not text.strip():
@@ -101,7 +135,7 @@ def markdown(suite, rows, problems, latency, serial_tail):
     out += [f"| {cell(n)} | {cell(s)} | {cell(d)} ms | {cell(t)} |" for n, s, d, t in rows]
     if latency:
         keys = ["path", "kind", "count", "min_us", "p50_us", "p95_us", "p99_us", "max_us"]
-        out += ["", "### HID latency in the VM, microseconds (reported, not gated)", ""]
+        out += ["", "### HID latency in the VM, microseconds", ""]
         out += ["| " + " | ".join(keys) + " |", "|" + "---|" * len(keys)]
         out += ["| " + " | ".join(cell(r.get(k, "")) for k in keys) + " |" for r in latency]
     if problems:

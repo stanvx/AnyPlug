@@ -12,8 +12,6 @@ test_control_stock_to_stock() {
     stock_attach "${HID_ID}"
     check_hid_in 50
     check_hid_out 50
-    _raw=$(need_node hidraw "${HID_ID}") || fail "no imported hidraw node"
-    record_latency reference "${_raw}" 300
     stock_detach "${HID_ID}"
 }
 
@@ -87,4 +85,28 @@ test_our_client_stock_server_acm() {
     stock_server_start "${ACM_ID}"
     client_attach "${ACM_ID}"
     check_acm 65536
+}
+
+# ---- Latency ------------------------------------------------------------------
+
+# Same device, same client, two servers, taking turns. The host compares the
+# medians; see LATENCY_LIMIT in verify_results.py.
+test_latency_against_reference() {
+    gadget_hid
+    for _ in 1 2; do
+        stock_server_start "${HID_ID}"
+        stock_attach "${HID_ID}"
+        record_latency reference "$(need_node hidraw "${HID_ID}")" 300
+        stock_detach "${HID_ID}"
+        kill -TERM "${SERVER}"
+        wait_until 10 gone "${SERVER}" || fail "usbipd ignored SIGTERM"
+        usbip unbind -b "$(original_busid "${HID_ID}")" >> "${T}/usbipd.log" 2>&1 || fail "usbip unbind failed"
+
+        server_start
+        stock_attach "${HID_ID}"
+        record_latency anyplug "$(need_node hidraw "${HID_ID}")" 300
+        stock_detach "${HID_ID}"
+        kill -TERM "${SERVER}"
+        wait_until 10 gone "${SERVER}" || fail "usbip-server ignored SIGTERM"
+    done
 }
