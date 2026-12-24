@@ -1,119 +1,108 @@
-# AnyPlug — Cross-Platform USB/IP Bridge
+# AnyPlug
 
-**Pass any USB device over the network between Android, Android TV, and Windows with sub-millisecond latency.**
+Plug a USB device into one computer and use it on another, over the network.
 
-Cross-platform USB/IP bridge built on the Linux kernel USB/IP protocol (see [PROTOCOL.md](PROTOCOL.md)).
+The receiving computer loads the device's real driver, as if the device were
+plugged in there. So a steering wheel keeps its force feedback and a drive stays
+a drive, which controller forwarding in streaming programs cannot offer. AnyPlug
+uses USB/IP, the protocol of the Linux kernel, and adds pairing and encryption.
 
-### Use Case
+The computer with the device is the **server**, the one that uses it is the
+**client**.
 
-```
-Phone (Server, USB device attached) ◄── Wi-Fi ──► TV (Client, sees remote USB)
-```
+**Status: alpha.** It works in our Linux test machine with simulated USB devices.
+Nobody has reported results with real devices yet;
+[docs/HARDWARE-TESTS.md](docs/HARDWARE-TESTS.md) is a checklist for trying.
 
-All device features — native drivers, FFB, gamepad rumble — work as if locally connected.
+## What works where
 
----
+| | Share its devices (server) | Use devices of others (client) |
+|---|---|---|
+| **Linux** x86_64 | Tested in a virtual machine | Tested in a virtual machine. Needs root and the kernel module `vhci-hcd` |
+| **Linux** arm64, armv7, such as Raspberry Pi 2 and newer | Same program, not tested on a device | Same program, not tested on a device |
+| **Windows** 10 (1903) and 11 | Written, not tested on hardware. Only devices with the WinUSB driver, so [not controllers, keyboards and mice as they come](docs/SETUP.md#which-devices-can-be-shared) | Written, not tested on hardware. Needs the separate [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver |
+| **macOS** 11 and newer | Written, never run on a Mac | Written, never run on a Mac. Needs a signing permission that Apple has to grant first |
+| **Android** 9 and newer, **Android TV** 8 and newer | Written, not tested on hardware. Cannot pair yet | Only rooted devices whose kernel has `vhci-hcd`. Others: not possible |
+| **iPhone, iPad** | Not possible: iOS gives apps no access to USB devices | Not possible |
+| Raspberry Pi 1 and Zero (ARMv6), RISC-V | No build | No build |
 
-## Supported Platforms
+Webcams, microphones and other audio devices (isochronous transfers) are
+[out of scope](docs/adr/0002-v1-device-scope.md) for now.
 
-| Platform         | Server (export) | Client (import) | Service Mode |
-|------------------|:---------------:|:---------------:|:------------:|
-| **Windows 10/11**| ✅              | ✅              | ✅ Windows Service |
-| **Android 9+**   | ✅ USB Host     | ✅ VHCI module  | ✅ Foreground Service |
-| **Android TV 9+**| ⚠️ Limited      | ✅              | ✅ Foreground Service |
-| **Linux**        | ✅ (usbip-host) | ✅ (vhci-hcd)   | ✅ systemd |
+## Quick start: a controller from one Linux computer on another
 
----
-
-## Quick Start
-
-### Windows → Windows
-
-```powershell
-winget install USB-Passthrough
-anyplug serve --device "My Keyboard"    # machine with USB device
-anyplug connect --server 192.168.1.100 --device "My Keyboard"  # gaming machine
-```
-
-### Android Phone → Android TV
-
-Install APKs on both devices. Plug USB device into phone via USB-C hub.
-Open the app on both — auto-discovery via mDNS. Tap the device on TV to connect.
-
----
-
-## Key Features
-
-- **True USB passthrough** — not HID emulation. FFB, gamepad rumble, pedals all work.
-- **USB/IP protocol** — same as Linux kernel, battle-tested since 2008.
-- **mDNS discovery** — no IP config needed, devices find each other.
-- **Pairing and encryption** — only computers you paired once can use a device, over an encrypted connection ([setup](docs/SETUP.md#pairing)).
-- **Sub-1ms per-URB latency** on Ethernet, 2-5ms on Wi-Fi 6.
-- **Service mode** — runs headless, survives reboots.
-- **Android TV UI** — D-pad navigable, remote-friendly.
-- **Auto-reconnect** — survives network flaps and device cycles.
-
----
-
-## Architecture
-
-See [ARCHITECTURE.md](ARCHITECTURE.md).
-
-```
-┌────────────────────────────────────────────────┐
-│  Android · Android TV · Windows (frontends)    │
-│  ┌──────────────────────────────────────────┐  │
-│  │  Rust USB/IP Core (Protocol · URB · mDNS)│  │
-│  └────────────────┬─────────────────────────┘  │
-│  ┌────────────────┴─────────────────────────┐  │
-│  │  Platform USB Stack (libusb/WinUSB/Android)│ │
-│  └──────────────────────────────────────────┘  │
-└────────────────────────────────────────────────┘
-```
-
----
-
-## Latency Budget
-
-HID URB round-trip on gigabit Ethernet: **~700 µs total RTT**.
-
-For FFB at 250 Hz (<4ms needed): 5x headroom on Ethernet, 2x on good Wi-Fi.
-
----
-
-## Building From Source
-
-Prerequisites: Rust 1.78+, Android SDK 34+, JDK 17+
+The installer needs a release later than v0.5.1. There is none yet, so build the
+programs first ([Rust](https://rustup.rs) and a C compiler are needed):
 
 ```bash
-git clone https://github.com/stanvx/anyplug && cd anyplug
-cargo build --release                       # all Rust crates
-cd android && ./gradlew assembleRelease     # Android APK
-cd windows/installer && makensis installer.nsi  # Windows installer
+git clone https://github.com/stanvx/AnyPlug && cd AnyPlug
+cargo build --release -p usbip-server -p usbip-client
 ```
 
-See [docs/BUILDING.md](docs/BUILDING.md) for platform-specific details.
+**1. On the computer with the controller**
 
----
+```bash
+sudo packaging/install.sh server --from target/release
+sudo usbip-server list      # shows your devices
+sudo usbip-server pair      # shows a code such as 7K2M-Q9XD-4HVT
+```
 
-## Documentation Index
+**2. On the computer you play on**, with the address and code from step 1
 
-| Document | What's Inside |
-|----------|---------------|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Full system design, data flow, thread model |
-| [PROTOCOL.md](PROTOCOL.md) | USB/IP wire protocol reference |
-| [docs/SETUP.md](docs/SETUP.md) | Step-by-step setup per platform |
-| [docs/ANDROID-TV.md](docs/ANDROID-TV.md) | TV-specific setup, sideloading, remote navigation |
-| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Tuning, buffer sizes, Wi-Fi vs Ethernet |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common issues and fixes |
-| [docs/BUILDING.md](docs/BUILDING.md) | Compile from source |
+```bash
+sudo packaging/install.sh client --from target/release
+sudo usbip-client pair 192.168.1.20 7K2M-Q9XD-4HVT
+sudo usbip-client list 192.168.1.20
+sudo usbip-client connect 192.168.1.20 1-2      # the bus ID from the list
+```
 
----
+The controller is now a device of the second computer, until you press Ctrl+C.
+The first one cannot use it meanwhile.
+
+Once there is a release, this replaces the build and `--from`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/stanvx/AnyPlug/main/packaging/install.sh | sudo sh -s -- server
+```
+
+Windows, macOS, Android, connecting at every start, updating and removing:
+[docs/SETUP.md](docs/SETUP.md).
+
+## Security
+
+- Only computers that were paired once can see or use devices. A code works once
+  and for five minutes.
+- Paired connections are authenticated and encrypted (Noise, AES-256-GCM).
+- `--allow-unpaired` turns both off, for clients that cannot pair, such as the
+  `usbip` tool of Linux and currently our Android app. Then everybody who can
+  reach the port can read your keyboard.
+- A paired computer may use every device that the server shares. `--allow` limits
+  which those are.
+- The code has not been audited. See [SECURITY.md](SECURITY.md).
+
+## Latency
+
+Measured in an emulated virtual machine, where everything is slower than on real
+hardware: AnyPlug's server adds 1.4 ms to an input report, the Linux kernel's own
+USB/IP server 0.9 ms. Encryption costs about 0.1 ms more. We have not measured
+Wi-Fi, Ethernet or real devices; your network usually dominates.
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) has the method and the numbers.
+
+## Documentation
+
+| | |
+|---|---|
+| [SETUP](docs/SETUP.md) | Installation and use on every platform |
+| [TROUBLESHOOTING](docs/TROUBLESHOOTING.md) | When something does not work |
+| [TAILSCALE](docs/TAILSCALE.md) | Over the internet |
+| [MOONLIGHT](docs/MOONLIGHT.md) | Next to Moonlight, Sunshine and Steam Remote Play |
+| [DOCKER](docs/DOCKER.md), [Home Assistant](homeassistant/addon/README.md) | Server in a container |
+| [ANDROID-TV](docs/ANDROID-TV.md) | Android TV |
+| [PORTS](docs/api/PORTS.md) | Ports, REST API and web console |
+| [HARDWARE-TESTS](docs/HARDWARE-TESTS.md) | Checklist for real devices |
+| [BUILDING](docs/BUILDING.md), [CONTRIBUTING](CONTRIBUTING.md) | Development |
+| [ARCHITECTURE](ARCHITECTURE.md), [PROTOCOL](PROTOCOL.md), [ROADMAP](ROADMAP.md) | How it works, and what is missing |
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
-
-## Status
-
-**Alpha.** Core protocol works. Android TV client needs VHCI kernel module on rooted devices. See [ROADMAP.md](ROADMAP.md) for what's coming.
+MIT, see [LICENSE](LICENSE).

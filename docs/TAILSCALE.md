@@ -10,15 +10,18 @@ this against a live tailnet yet.
 ## Server
 
 ```bash
-usbip-server --tailscale
-usbip-server pair        # once for each client, in another terminal
+sudo packaging/install.sh server --from target/release --tailscale   # as a service
+sudo usbip-server pair                                               # once for each client
 ```
+
+Or without a service: `sudo usbip-server --tailscale`. To add it to an installed
+service, edit `/etc/anyplug/server.env`.
 
 `--tailscale` listens on this machine's Tailscale address only, for the USB/IP
 port and the metrics port. The REST API stays on 127.0.0.1 unless `--api-bind`
 says otherwise. Machines on the local network cannot
 connect. If Tailscale is not connected the server exits instead of listening
-somewhere else; let the service manager restart it. It does not work with
+somewhere else; the installed service tries again every 5 seconds. It does not work with
 userspace networking, where the machine has no Tailscale network interface.
 
 Only [paired](SETUP.md#pairing) computers can use the devices. With
@@ -32,10 +35,10 @@ connect with `usbip-client connect --plaintext`. The pairing is still checked.
 ## Client
 
 ```bash
-usbip-client discover --tailscale
-usbip-client pair couch-pc
-usbip-client list couch-pc
-usbip-client connect couch-pc 1-1
+sudo usbip-client discover --tailscale
+sudo usbip-client pair couch-pc
+sudo usbip-client list couch-pc
+sudo usbip-client connect couch-pc 1-1
 ```
 
 `discover --tailscale` asks the Tailscale client on this machine for its peers
@@ -45,7 +48,7 @@ seconds, 16 are asked at a time. Peer data goes nowhere else.
 
 The REST API offers the same as `POST /api/scan/tailscale`.
 
-The daemon accepts names as well:
+The client service accepts names as well, in `/etc/usbip-client/config.toml`:
 
 ```toml
 [[connections]]
