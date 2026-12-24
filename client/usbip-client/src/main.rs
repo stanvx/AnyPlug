@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::str::FromStr;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[cfg(unix)]
@@ -53,10 +54,11 @@ enum Commands {
     /// Pair with a server, so that it lets this computer use its devices
     Pair {
         /// Server: host name or IP address, optionally with :port
+        #[arg(value_parser = parse::<ServerAddr>)]
         server: ServerAddr,
         /// Code shown by `usbip-server pair` on the server; asked for if left
         /// out
-        #[arg(value_parser = parse_code)]
+        #[arg(value_parser = parse::<PairingCode>)]
         code: Option<PairingCode>,
         /// Name of this computer in the list of the server
         #[arg(long)]
@@ -81,6 +83,7 @@ enum Commands {
     /// List devices exported by a server
     List {
         /// Server: host name or IP address, optionally with :port
+        #[arg(value_parser = parse::<ServerAddr>)]
         server: ServerAddr,
         #[command(flatten)]
         security: SecurityArgs,
@@ -88,6 +91,7 @@ enum Commands {
     /// Import a USB device from a server (foreground mode)
     Connect {
         /// Server: host name or IP address, optionally with :port
+        #[arg(value_parser = parse::<ServerAddr>)]
         server: ServerAddr,
         /// Device bus ID to import
         busid: String,
@@ -122,6 +126,7 @@ enum DaemonCtlAction {
     /// Tell the daemon to connect and import a device
     Connect {
         /// Server: host name or IP address, optionally with :port
+        #[arg(value_parser = parse::<ServerAddr>)]
         server: ServerAddr,
         /// Device bus ID to import
         busid: String,
@@ -139,9 +144,12 @@ enum DaemonCtlAction {
     Shutdown,
 }
 
-/// Without the ID and category that errors have in logs.
-fn parse_code(text: &str) -> Result<PairingCode, String> {
-    text.parse().map_err(|e: UsbIpError| e.kind().to_string())
+/// Parse an argument. Errors come without the ID and category they have in logs.
+fn parse<T: FromStr<Err = UsbIpError>>(text: &str) -> Result<T, String> {
+    text.parse().map_err(|e: UsbIpError| match e.kind() {
+        ErrorKind::InvalidMessage(message) => message.clone(),
+        other => other.to_string(),
+    })
 }
 
 /// Linux lets only root attach devices, and root has its own keys. Find that
@@ -344,7 +352,10 @@ async fn run() -> UsbIpResult<()> {
             let response = usbip_client::daemon::send_daemon_command(&socket_path, &cmd).await?;
 
             if response.status == "ok" {
-                println!("OK: {}", response.message.as_deref().unwrap_or(""));
+                println!(
+                    "{}",
+                    response.message.as_deref().unwrap_or("The client service is running.")
+                );
                 if let Some(connections) = &response.connections {
                     if connections.is_empty() {
                         println!("  No active connections.");

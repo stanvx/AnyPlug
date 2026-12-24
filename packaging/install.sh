@@ -241,9 +241,11 @@ install_systemd_service() { # NAME
     systemctl enable "$1.service" >/dev/null 2>&1 || die "could not enable $1.service"
     systemctl restart "$1.service" || true
     sleep 2
-    systemctl is-active --quiet "$1.service" ||
-        die "$1.service does not start. See: ${sudo}journalctl -u $1 -n 20"
-    say "Started the service $1, now and at every start"
+    if systemctl is-active --quiet "$1.service"; then
+        say "Started the service $1, now and at every start"
+    else
+        failed="$failed $1"
+    fi
 }
 
 install_launchd_service() {
@@ -292,8 +294,12 @@ install_all() {
     fi
     work=$(mktemp -d)
     trap 'rm -rf "${work:?}"' EXIT
-    vhci_missing=no
-    for name in $programs; do fetch "$name" && check "$name"; done
+    vhci_missing=no failed=''
+    # Not joined with "&&", which would turn "set -e" off inside of them.
+    for name in $programs; do
+        fetch "$name"
+        check "$name"
+    done
     for name in $programs; do install_program "$name"; done
     case "$programs" in *usbip-client*) prepare_vhci ;; esac
     if [ "$service" = no ]; then
@@ -333,6 +339,11 @@ next_steps() {
         say "On Ubuntu: ${sudo}apt install linux-modules-extra-$(uname -r)"
         say "Other systems need a kernel that includes it."
     fi
+    for name in $failed; do
+        say ""
+        say "Error: the service $name does not start. The reason is in: ${sudo}journalctl -u $name -n 20" >&2
+    done
+    [ -z "$failed" ]
 }
 
 uninstall() {
