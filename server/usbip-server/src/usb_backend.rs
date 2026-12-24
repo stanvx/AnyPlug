@@ -131,6 +131,12 @@ pub(crate) fn usb_error_code(e: rusb::Error) -> UsbErrorCode {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn is_root() -> bool {
+    // SAFETY: takes no arguments and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
 pub(crate) fn map_usb_err(e: rusb::Error) -> UsbIpError {
     UsbIpError::from(usb_error_code(e))
 }

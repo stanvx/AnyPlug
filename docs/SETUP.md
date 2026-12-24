@@ -13,6 +13,8 @@ Complete setup instructions for the USB/IP passthrough system on Linux, Windows,
 - [Linux Client Setup (VHCI)](#linux-client-setup-vhci)
 - [Windows Server Setup](#windows-server-setup)
 - [Windows Client Setup](#windows-client-setup)
+- [macOS Server Setup](#macos-server-setup)
+- [macOS Client Setup](#macos-client-setup)
 - [Android Setup](#android-setup)
 - [Encryption Setup](#encryption-setup)
 - [mDNS Discovery](#mdns-discovery)
@@ -180,6 +182,64 @@ The port defaults to 3240. No administrator rights are needed. Closing the windo
 The driver connects to the server by itself, so without encryption no traffic passes through AnyPlug. With `--encrypt` the driver connects to AnyPlug on this PC, which adds a little latency, and the driver's own tools show the device at `127.0.0.1` with a random bus ID.
 
 If AnyPlug is killed instead of closed, an unencrypted device stays connected. Connect it again in AnyPlug to take it over, or run `usbip detach --all` from usbip-win2.
+
+---
+
+## macOS Server Setup
+
+> The macOS server compiles, but has not been tested on a Mac yet. Please report what works.
+
+### Install
+
+There is no download for macOS yet. Install Rust and the Xcode command line tools (`xcode-select --install`), then:
+
+```bash
+cargo build --release -p usbip-server
+sudo install -d /usr/local/bin
+sudo install -m 755 target/release/usbip-server /usr/local/bin/
+sudo usbip-server --allow 046d:c261
+```
+
+### Why root
+
+Devices that macOS has a driver for, such as keyboards, mice, game controllers, disks and serial adapters, have to be taken away from that driver. macOS allows this to root only, or to a program signed with the entitlement `com.apple.vm.device-access`, which Apple grants on request. Without root, only devices that no driver uses can be shared, and importing others fails with a hint saying so.
+
+While a device is imported:
+
+- It is gone from this Mac: all its interfaces are taken over together. Do not share your only keyboard or mouse.
+- Afterwards macOS resets it and starts its drivers again, which takes a moment. Its bus ID stays the same, its device number changes.
+- Eject disks before sharing them. macOS is not asked to unmount them.
+
+The built-in keyboard and trackpad of current MacBooks are not USB devices and are never listed.
+
+### Start at boot
+
+```bash
+sudo cp macos/io.github.stanvx.anyplug.server.plist /Library/LaunchDaemons/
+sudo chown root:wheel /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
+tail -f /var/log/anyplug-server.log
+```
+
+As it is, the server shares every device. To choose devices, add these lines after `<string>/usr/local/bin/usbip-server</string>` before the `bootstrap` command, once per device:
+
+```xml
+<string>--allow</string>
+<string>046d:c261</string>
+```
+
+To stop and remove it:
+
+```bash
+sudo launchctl bootout system/io.github.stanvx.anyplug.server
+sudo rm /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
+```
+
+If the macOS firewall is on, allow incoming connections for `usbip-server` in *System Settings > Network > Firewall*.
+
+### Known limits
+
+If the importing computer cancels one of several transfers waiting on the same endpoint, macOS cancels all of them. Drivers normally cancel all of them anyway.
 
 ---
 

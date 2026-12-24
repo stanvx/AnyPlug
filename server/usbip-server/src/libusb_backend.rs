@@ -44,7 +44,26 @@ impl LibusbBackend {
     pub fn new() -> UsbIpResult<Self> {
         let context = Context::new().map_err(map_usb_err)?;
         let events = Arc::new(EventLoop::spawn(context.clone())?);
+        #[cfg(target_os = "macos")]
+        if !crate::usb_backend::is_root() {
+            warn!(
+                "not running as root: only devices without a macOS driver can be shared, \
+                 which excludes keyboards, mice, game controllers and disks"
+            );
+        }
         Ok(Self { context, events })
+    }
+
+    fn try_open(&self, busid: &str) -> UsbIpResult<Arc<dyn UsbSession>> {
+        let device = self
+            .context
+            .devices()
+            .map_err(map_usb_err)?
+            .iter()
+            .find(|d| busid_of(d) == busid)
+            .ok_or_else(|| device_not_found(busid))?;
+        let handle = device.open().map_err(map_usb_err)?;
+        Ok(Arc::new(LibusbSession::new(busid, handle, self.events.clone())?))
     }
 }
 
@@ -60,15 +79,10 @@ impl UsbBackend for LibusbBackend {
     }
 
     fn open(&self, busid: &str) -> UsbIpResult<Arc<dyn UsbSession>> {
-        let device = self
-            .context
-            .devices()
-            .map_err(map_usb_err)?
-            .iter()
-            .find(|d| busid_of(d) == busid)
-            .ok_or_else(|| device_not_found(busid))?;
-        let handle = device.open().map_err(map_usb_err)?;
-        Ok(Arc::new(LibusbSession::new(busid, handle, self.events.clone())?))
+        #[cfg(target_os = "macos")]
+        return crate::macos_capture::open_with_retry(|| self.try_open(busid));
+        #[cfg(not(target_os = "macos"))]
+        self.try_open(busid)
     }
 
     fn hotplug_source(&self) -> Option<Box<dyn HotplugSource>> {
@@ -194,8 +208,15 @@ impl Layout {
             },
             Err(e) => return Err(e),
         };
-        for interface in config.interfaces() {
-            let number = interface.number();
+        let numbers: Vec<u8> = config.interfaces().map(|i| i.number()).collect();
+        self.claim_each(handle, &numbers)?;
+        self.refresh_endpoints(&config);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn claim_each(&mut self, handle: &DeviceHandle<Context>, numbers: &[u8]) -> rusb::Result<()> {
+        for &number in numbers {
             if matches!(handle.kernel_driver_active(number), Ok(true)) {
                 handle.detach_kernel_driver(number)?;
                 self.detached.insert(number);
@@ -203,7 +224,20 @@ impl Layout {
             handle.claim_interface(number)?;
             self.claimed.push(number);
         }
-        self.refresh_endpoints(&config);
+        Ok(())
+    }
+
+    /// macOS detaches the drivers of all interfaces at once, and wants them
+    /// reattached once.
+    #[cfg(target_os = "macos")]
+    fn claim_each(&mut self, handle: &DeviceHandle<Context>, numbers: &[u8]) -> rusb::Result<()> {
+        let mut captured = !self.detached.is_empty();
+        let result = crate::macos_capture::claim_all(handle, numbers, &mut captured);
+        if captured && self.detached.is_empty() {
+            self.detached.insert(0);
+        }
+        result?;
+        self.claimed.extend_from_slice(numbers);
         Ok(())
     }
 
@@ -285,6 +319,33 @@ impl Layout {
         self.refresh_endpoints(&handle.device().active_config_descriptor()?);
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::macos_capture::Capturable for DeviceHandle<Context> {
+    fn driver_active(&self, interface: u8) -> rusb::Result<bool> {
+        self.kernel_driver_active(interface)
+    }
+    fn capture(&self) -> rusb::Result<()> {
+        // libusb ignores the interface number here.
+        self.detach_kernel_driver(0)
+    }
+    fn claim(&self, interface: u8) -> rusb::Result<()> {
+        self.claim_interface(interface)
+    }
+    fn release(&self, interface: u8) {
+        let _ = self.release_interface(interface);
+    }
+}
+
+/// The error for a device that could not be claimed.
+fn claim_error(e: rusb::Error, busid: &str) -> UsbIpError {
+    let error = UsbIpError::from(usb_error_code(e)).with_context("busid", busid);
+    #[cfg(target_os = "macos")]
+    if let Some(hint) = crate::macos_capture::hint(e, crate::usb_backend::is_root()) {
+        return error.with_context("hint", hint);
+    }
+    error
 }
 
 /// Control requests that change host-side state. Sending them as ordinary
@@ -371,8 +432,7 @@ impl LibusbSession {
         handle: DeviceHandle<Context>,
         events: Arc<EventLoop>,
     ) -> UsbIpResult<Self> {
-        let layout = Layout::claim(&handle)
-            .map_err(|e| UsbIpError::from(usb_error_code(e)).with_context("busid", busid))?;
+        let layout = Layout::claim(&handle).map_err(|e| claim_error(e, busid))?;
         let device = Arc::new(OpenDevice {
             io: AsyncHandle::new(handle, events),
             layout: Mutex::new(layout),

@@ -5,11 +5,13 @@ pub mod exports;
 mod fake_backend;
 pub mod hotplug;
 mod importer;
-#[cfg(target_os = "macos")]
-pub mod iokit_backend;
 mod libusb_backend;
 mod libusb_hotplug;
 mod libusb_transfer;
+// Free of macOS calls, so that its tests run everywhere.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod macos_capture;
 pub mod metrics;
 mod outbox;
 pub mod server;
