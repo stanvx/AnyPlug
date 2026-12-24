@@ -1,5 +1,7 @@
 package com.anyplug.server
 
+import com.anyplug.pairing.ClientAccess
+import com.anyplug.pairing.PublicKey
 import com.anyplug.protocol.UsbIpWire
 import java.io.BufferedInputStream
 import java.io.IOException
@@ -21,6 +23,7 @@ class UsbIpListener(
     private val port: Int,
     private val backend: UrbBackend,
     private val describe: () -> UsbIpWire.ExportedDevice,
+    private val access: ClientAccess,
     private val hooks: Hooks = Hooks(),
 ) {
     class Hooks(
@@ -33,6 +36,9 @@ class UsbIpListener(
 
     private val lock = Any()
     private val clients = HashSet<Socket>()
+
+    /** Who uses the device or the list right now. The key is null without pairing. */
+    private val users = HashMap<Socket, PublicKey?>()
     private var serverSocket: ServerSocket? = null
     private var closed = false
 
@@ -95,6 +101,12 @@ class UsbIpListener(
         sockets.forEach { runCatching { it.close() } }
     }
 
+    /** Disconnect everybody who is not allowed any more, after a change of the pairings. */
+    fun endDisallowed() {
+        val connected = synchronized(lock) { users.toMap() }
+        connected.filterValues { !access.isAllowed(it) }.keys.forEach { runCatching { it.close() } }
+    }
+
     private fun isClosed(): Boolean = synchronized(lock) { closed }
 
     private fun register(socket: Socket): Boolean = synchronized(lock) {
@@ -116,30 +128,65 @@ class UsbIpListener(
             hooks.log("connection failed: $e")
         } finally {
             runCatching { socket.close() }
-            synchronized(lock) { clients.remove(socket) }
+            synchronized(lock) {
+                clients.remove(socket)
+                users.remove(socket)
+            }
         }
     }
 
     private fun handshake(socket: Socket, input: InputStream, output: OutputStream) {
+        val request = readRequest(input, output) ?: return
+        when (request.code) {
+            UsbIpWire.OP_REQ_PAIR -> access.pair(input, output)
+            UsbIpWire.OP_REQ_SESSION -> {
+                val session = access.openSession(input, output)
+                if (session == null) {
+                    hooks.log("refused a computer that is not paired")
+                    return
+                }
+                val inner = readRequest(session.input, session.output) ?: return
+                serve(socket, session.input, session.output, inner, session.remoteKey)
+            }
+            else -> serve(socket, input, output, request, key = null)
+        }
+    }
+
+    private fun readRequest(input: InputStream, output: OutputStream): UsbIpWire.OpCommon? {
         val header = ByteArray(UsbIpWire.OP_COMMON_SIZE)
-        if (!UsbIpWire.readFullyOrEof(input, header)) return
+        if (!UsbIpWire.readFullyOrEof(input, header)) return null
         val request = UsbIpWire.decodeOpCommon(header)
-        if (request.version != UsbIpWire.VERSION) {
-            hooks.log("unsupported version 0x${request.version.toString(16)}")
-            output.write(errorFor(request, UsbIpWire.ST_ERROR))
+        if (request.version == UsbIpWire.VERSION) return request
+        hooks.log("unsupported version 0x${request.version.toString(16)}")
+        output.write(errorFor(request, UsbIpWire.ST_ERROR))
+        return null
+    }
+
+    private fun serve(
+        socket: Socket,
+        input: InputStream,
+        output: OutputStream,
+        request: UsbIpWire.OpCommon,
+        key: PublicKey?,
+    ) {
+        val busId = if (request.code == UsbIpWire.OP_REQ_IMPORT) {
+            UsbIpWire.decodeBusId(UsbIpWire.readExactly(input, UsbIpWire.BUSID_SIZE))
+        } else {
+            null
+        }
+        // Registered before the check, so that a revocation cannot slip between.
+        synchronized(lock) { users[socket] = key }
+        if (!access.isAllowed(key)) {
+            hooks.log("refused a computer that is not paired")
+            output.write(errorFor(request, UsbIpWire.ST_NA))
             return
         }
-        when (request.code) {
-            UsbIpWire.OP_REQ_DEVLIST -> {
+        when {
+            request.code == UsbIpWire.OP_REQ_DEVLIST -> {
                 output.write(UsbIpWire.encodeDeviceListReply(listOf(describe())))
                 output.flush()
             }
-            UsbIpWire.OP_REQ_IMPORT -> {
-                val busId = UsbIpWire.decodeBusId(
-                    UsbIpWire.readExactly(input, UsbIpWire.BUSID_SIZE),
-                )
-                serveImport(socket, input, output, busId)
-            }
+            busId != null -> serveImport(socket, input, output, busId)
             else -> {
                 hooks.log("unsupported request 0x${request.code.toString(16)}")
                 output.write(errorFor(request, UsbIpWire.ST_NA))

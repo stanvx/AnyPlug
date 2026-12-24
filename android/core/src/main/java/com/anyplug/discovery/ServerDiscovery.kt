@@ -201,8 +201,13 @@ class ServerDiscovery(
                     ?: info.server.let { if (it.endsWith(".")) it.dropLast(1) else it }
                 if (host.isEmpty()) return
                 val port = info.port
-                val devices = parseDevices(info)
-                val server = DiscoveredServer(host = host, port = port, devices = devices)
+                val requiresPairing = info.getPropertyString("pairing") == "required"
+                val server = DiscoveredServer(
+                    host = host,
+                    port = port,
+                    devices = if (requiresPairing) emptyList() else parseDevices(info),
+                    requiresPairing = requiresPairing,
+                )
                 mergeServer(server)
             }
         }

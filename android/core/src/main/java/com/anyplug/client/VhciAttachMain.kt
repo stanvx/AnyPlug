@@ -1,11 +1,14 @@
 package com.anyplug.client
 
 import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.system.Os
+import android.system.OsConstants
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -18,18 +21,22 @@ import kotlin.concurrent.thread
  * process that writes it: whoever writes must be root and must own the
  * connection to the server.
  *
- * It reads host, port and bus ID from standard input, one per line, reports
+ * It reads a [HelperRequest] from standard input, reports
  * with the `REPLY_` prefixes below on standard output, and then stays alive.
  * When standard input closes, because the user stopped or the app died, it
  * detaches the device.
+ *
+ * The kernel cannot decrypt. With a paired server it gets one end of a socket
+ * pair instead of the connection, and two threads here relay between the other
+ * end and the server.
  */
 object VhciAttachMain {
     const val REPLY_ATTACHED = "anyplug-attached"
     const val REPLY_ERROR = "anyplug-error "
+    const val REPLY_SERVER = "anyplug-server "
     const val REPLY_GONE = "anyplug-gone"
 
     private val controller = File("/sys/devices/platform/vhci_hcd.0")
-    private const val TIMEOUT_MS = 5_000
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -46,20 +53,21 @@ object VhciAttachMain {
     }
 
     private fun run(input: BufferedReader) {
-        val host = input.readLine() ?: throw IOException("no server given")
-        val port = input.readLine()?.toIntOrNull() ?: throw IOException("no port given")
-        val busId = input.readLine() ?: throw IOException("no bus ID given")
-
+        val request = HelperRequest.read(input)
         requireDriver()
-        val socket = connect(host, port)
-        val record = importRemoteDevice(socket.getInputStream(), socket.getOutputStream(), busId)
-        // The kernel inherits the receive timeout, and an idle device is silent.
-        socket.soTimeout = 0
+        val link = ServerLink.open(request.host, request.port, request.identity, request.servers)
+        val record = importRemoteDevice(link.input, link.output, request.busId)
+        // An idle device is silent. The kernel inherits the timeout as well.
+        link.socket.soTimeout = 0
 
-        // Neither `socket` nor `descriptor` is ever closed here: on Android 9
-        // and older they share one descriptor. The process exit releases them.
-        val descriptor = ParcelFileDescriptor.fromSocket(socket)
-        val vhciPort = attach(descriptor.fd, record.devId, record.speed)
+        // None of the descriptors is closed here: on Android 9 and older, `link`
+        // and its descriptor share one. The process exit releases them.
+        val vhciPort = if (link.server == null) {
+            attach(ParcelFileDescriptor.fromSocket(link.socket).fd, record.devId, record.speed)
+        } else {
+            println(REPLY_SERVER + link.server.toHex())
+            attachRelayed(link, record.devId, record.speed)
+        }
         println(REPLY_ATTACHED)
         System.out.flush()
 
@@ -87,15 +95,29 @@ object VhciAttachMain {
         }
     }
 
-    private fun connect(host: String, port: Int): Socket = try {
-        Socket().apply {
-            tcpNoDelay = true
-            keepAlive = true
-            soTimeout = TIMEOUT_MS
-            connect(InetSocketAddress(host, port), TIMEOUT_MS)
+    /** Give the kernel one end of a socket pair, and relay to the other one. */
+    private fun attachRelayed(link: ServerLink, devId: Int, speed: Int): Int {
+        val (kernel, ours) = ParcelFileDescriptor.createSocketPair()
+        val port = attach(kernel.fd, devId, speed)
+        // The kernel holds its own reference. Ours would keep the pair open.
+        kernel.close()
+        val fromKernel = FileInputStream(ours.fileDescriptor)
+        val toKernel = FileOutputStream(ours.fileDescriptor)
+        val directions = listOf(
+            { relay(link.input, toKernel) },
+            { relay(fromKernel, link.output) },
+        )
+        for (direction in directions) {
+            thread(name = "relay", isDaemon = true) {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                runCatching(direction)
+                // Whichever side ended, end the other one too. The kernel then
+                // frees the port, which the loop in `run` notices.
+                runCatching { link.close() }
+                runCatching { Os.shutdown(ours.fileDescriptor, OsConstants.SHUT_RDWR) }
+            }
         }
-    } catch (e: IOException) {
-        throw IOException("Could not reach $host on port $port.", e)
+        return port
     }
 
     private fun attach(fd: Int, devId: Int, speed: Int): Int {

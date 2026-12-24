@@ -7,7 +7,9 @@ package com.anyplug.model
 data class DiscoveredServer(
     val host: String,
     val port: Int,
-    val devices: List<RemoteDevice>
+    val devices: List<RemoteDevice>,
+    /** It only shows its devices to paired computers. */
+    val requiresPairing: Boolean = false,
 )
 
 data class RemoteDevice(

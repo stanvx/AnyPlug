@@ -17,12 +17,17 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
 import com.anyplug.client.ClientSupport
+import com.anyplug.client.ServerLink
 import com.anyplug.client.UsbIpClient
+import com.anyplug.client.serverAddress
 import com.anyplug.discovery.RestProbe
 import com.anyplug.discovery.ServerAdvertiser
 import com.anyplug.discovery.ServerDiscovery
 import com.anyplug.discovery.ServerEndpoint
 import com.anyplug.model.DiscoveredServer
+import com.anyplug.model.RemoteDevice
+import com.anyplug.pairing.PairingCode
+import com.anyplug.pairing.PairingController
 import com.anyplug.protocol.UsbAddress
 import com.anyplug.server.UsbIpServer
 import com.anyplug.server.UsbIpServer.UsbDeviceFilter
@@ -33,6 +38,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
 
 /**
  * Foreground service that keeps the USB/IP connection alive.
@@ -72,6 +78,18 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
         get() = serverDiscovery?.servers
             ?: MutableStateFlow(emptyList())
 
+    /** Who may use the shared device, and which servers we know. */
+    val pairing: PairingController by lazy {
+        PairingController(
+            directory = File(noBackupFilesDir, "pairing"),
+            ownName = Build.MODEL,
+            scope = serviceScope,
+            onAccessChanged = ::onAccessChanged,
+            onError = { _errors.tryEmit(it) },
+            log = { Log.i(TAG, it) },
+        )
+    }
+
     private var wakeLock: PowerManager.WakeLock? = null
     private var transferWakeLock: PowerManager.WakeLock? = null
     private var wifiLocks: List<WifiManager.WifiLock> = emptyList()
@@ -107,6 +125,23 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
             val busId = UsbAddress.fromDeviceName(device.deviceName)?.busId
             if (busId != null && busId == sharedBusId) onDeviceDisconnected()
         }
+    }
+
+    /** Advertises the shared device again, and disconnects those who lost access. */
+    private fun onAccessChanged() {
+        serverRunner?.endDisallowed()
+        advertise()
+    }
+
+    private fun advertise() {
+        val busId = sharedBusId ?: return
+        serverAdvertiser?.register(
+            sharedDeviceName,
+            lastSharedVid,
+            lastSharedPid,
+            busId,
+            allowUnpaired = pairing.access.isAllowed(null),
+        )
     }
 
     /** Last-shared VID/PID — used for auto-reconnect on USB re-plug. */
@@ -331,6 +366,7 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
         val runner = UsbIpServer(
             context = this,
             deviceFilter = UsbDeviceFilter(vid, pid),
+            access = pairing.access,
             wakeLockManager = this,
         )
         serverRunner = runner
@@ -340,7 +376,7 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
                 runner.start { busId ->
                     if (serverRunner === runner) {
                         sharedBusId = busId
-                        serverAdvertiser?.register(deviceName, vid, pid, busId)
+                        advertise()
                     }
                 }
             }
@@ -381,6 +417,10 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
             serverHost = serverHost,
             serverPort = serverPort,
             busId = busId,
+            pairings = pairing.store,
+            onServerProven = {
+                pairing.recordServer(it, serverAddress(serverHost, serverPort))
+            },
         )
         clientRunner = runner
         setMode(Mode.CONNECTING, label)
@@ -398,6 +438,51 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
             Log.w(TAG, "Client ended", error)
             _errors.tryEmit(error?.message ?: "The remote USB device was disconnected.")
             stop()
+        }
+    }
+
+    /**
+     * Pair with a server that shows [code]. The outcome is a message in
+     * [errors], or an entry in the list of servers.
+     */
+    fun pairWithServer(host: String, port: Int, code: String, onPaired: (name: String) -> Unit) {
+        val parsed = PairingCode.parse(code)
+        if (parsed == null) {
+            _errors.tryEmit("A pairing code looks like 7K2M-Q9XD-4HVT.")
+            return
+        }
+        launchReporting {
+            val identity = pairing.store.identity
+            val server = ServerLink.pair(host, port, identity, parsed, Build.MODEL)
+            pairing.store.addServer(server.key, server.name, serverAddress(host, port))
+            pairing.refresh()
+            withContext(Dispatchers.Main) { onPaired(server.name) }
+        }
+    }
+
+    /** Ask a server for its devices, which it does not advertise to everybody. */
+    fun listDevices(host: String, port: Int, onListed: (List<RemoteDevice>) -> Unit) {
+        launchReporting {
+            val store = pairing.store
+            val devices = ServerLink.open(host, port, store.identity, store.servers).use { link ->
+                link.listDevices().map {
+                    val id = "%04x:%04x".format(it.vendorId, it.productId)
+                    RemoteDevice("USB device $id", it.busId, it.vendorId, it.productId)
+                }
+            }
+            if (devices.isEmpty()) {
+                _errors.tryEmit("$host does not share a USB device right now.")
+            } else {
+                withContext(Dispatchers.Main) { onListed(devices) }
+            }
+        }
+    }
+
+    private fun launchReporting(block: suspend () -> Unit) {
+        serviceScope.launch {
+            val error = failureOf { block() } ?: return@launch
+            Log.w(TAG, "request to a server failed", error)
+            _errors.tryEmit(error.message ?: "The server could not be reached.")
         }
     }
 

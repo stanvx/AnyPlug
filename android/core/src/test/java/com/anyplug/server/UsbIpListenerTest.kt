@@ -1,5 +1,8 @@
 package com.anyplug.server
 
+import com.anyplug.pairing.PairedAccess
+import com.anyplug.pairing.PairingStore
+import com.anyplug.pairing.PairingWindow
 import com.anyplug.protocol.UsbIpWire
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -7,7 +10,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.DataInputStream
 import java.net.InetAddress
 import java.net.Socket
@@ -22,6 +27,11 @@ class UsbIpListenerTest {
     private val record = UsbIpWire.DeviceRecord(
         "/sys/bus/usb/devices/1-5", "1-5", 1, 5, 3, 0x1234, 0x5678, 0x0100, 0, 0, 0, 1, 1, 1,
     )
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    @Volatile
+    private var allowUnpaired = true
     private val backend = FakeBackend()
     private val connected = AtomicInteger()
     private val disconnected = CountDownLatch(1)
@@ -37,6 +47,12 @@ class UsbIpListenerTest {
             describe = {
                 UsbIpWire.ExportedDevice(record, listOf(UsbIpWire.InterfaceRecord(3, 0, 0)))
             },
+            access = PairedAccess(
+                PairingStore(folder.root),
+                PairingWindow(),
+                ownName = "phone",
+                allowUnpaired = { allowUnpaired },
+            ),
             hooks = UsbIpListener.Hooks(
                 onClientConnected = { connected.incrementAndGet() },
                 onClientDisconnected = {
@@ -63,6 +79,31 @@ class UsbIpListenerTest {
         val reply = peer.read(8 + 4 + 312 + 4)
         assertEquals(1, ByteBuffer.wrap(reply).getInt(8))
         assertEquals(-1, peer.input.read())
+    }
+
+    @Test
+    fun `computers that are not paired are refused unless that is allowed`() {
+        allowUnpaired = false
+        for ((request, code) in listOf(
+            UsbIpWire.encodeOpCommon(UsbIpWire.OP_REQ_DEVLIST) to UsbIpWire.OP_REP_DEVLIST,
+            UsbIpWire.encodeImportRequest("1-5") to UsbIpWire.OP_REP_IMPORT,
+        )) {
+            val peer = Peer()
+            peer.send(request)
+            val reply = UsbIpWire.decodeOpCommon(peer.read(8))
+            assertEquals(UsbIpWire.OpCommon(0x0111, code, UsbIpWire.ST_NA), reply)
+            assertEquals(-1, peer.input.read())
+        }
+    }
+
+    @Test
+    fun `switching unpaired computers off ends their sessions`() {
+        val peer = Peer().also { it.import() }
+        listener.endDisallowed()
+        peer.assertNothingElse()
+        allowUnpaired = false
+        listener.endDisallowed()
+        assertTrue(disconnected.await(5, TimeUnit.SECONDS))
     }
 
     @Test

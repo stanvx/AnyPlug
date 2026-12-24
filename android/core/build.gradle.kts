@@ -48,6 +48,10 @@ dependencies {
     // Must be 'api' so AnyPlugService can read/write directly.
     api("androidx.datastore:datastore-preferences:1.0.0")
 
+    // X25519 for the pairing, which older versions of Android lack. Apache 2.0, maintained by Google; R8 keeps the few classes
+    // that are used.
+    implementation("com.google.crypto.tink:tink-android:1.15.0")
+
     // Notification support (foreground service)
     implementation("androidx.core:core:1.12.0")
 

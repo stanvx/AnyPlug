@@ -1,5 +1,7 @@
 package com.anyplug.client
 
+import com.anyplug.pairing.PairingStore
+import com.anyplug.pairing.PublicKey
 import com.anyplug.protocol.UsbIpWire
 import java.io.IOException
 
@@ -11,6 +13,7 @@ import java.io.IOException
  * and keeps it alive. Without root and the vhci_hcd driver the attempt fails;
  * there is no fallback, see [ClientSupport].
  *
+ * @param pairings has our key and the paired servers
  * @param apkPath path of the installed APK, which holds the helper's code
  */
 class UsbIpClient(
@@ -18,6 +21,8 @@ class UsbIpClient(
     private val serverHost: String,
     private val serverPort: Int = UsbIpWire.DEFAULT_PORT,
     private val busId: String,
+    private val pairings: PairingStore,
+    private val onServerProven: (PublicKey) -> Unit = {},
 ) {
     private val lock = Any()
     private var process: Process? = null
@@ -30,8 +35,9 @@ class UsbIpClient(
      * @throws IOException if the device could not be attached, or was lost
      */
     fun run(onAttached: () -> Unit) {
-        val request = listOf(serverHost, serverPort.toString(), busId)
-        if (request.any { it.isBlank() || '\n' in it || '\r' in it }) {
+        val request =
+            HelperRequest(serverHost, serverPort, busId, pairings.identity, pairings.servers)
+        if (listOf(serverHost, busId).any { it.isBlank() || '\n' in it || '\r' in it }) {
             throw IOException("Enter a server address and a bus ID.")
         }
         if (busId.toByteArray().size >= UsbIpWire.BUSID_SIZE) {
@@ -39,7 +45,7 @@ class UsbIpClient(
         }
         val helper = startHelper() ?: return
         try {
-            helper.outputStream.write(request.joinToString("\n", postfix = "\n").toByteArray())
+            helper.outputStream.write(request.encode().toByteArray())
             helper.outputStream.flush()
             relay(helper, onAttached)
         } catch (e: IOException) {
@@ -68,6 +74,9 @@ class UsbIpClient(
                     attached = true
                     if (!isStopped()) onAttached()
                 }
+                line.startsWith(VhciAttachMain.REPLY_SERVER) ->
+                    PublicKey.fromHex(line.removePrefix(VhciAttachMain.REPLY_SERVER))
+                        ?.let(onServerProven)
                 line == VhciAttachMain.REPLY_GONE ->
                     throw IOException("The connection to $serverHost was lost.")
                 line.startsWith(VhciAttachMain.REPLY_ERROR) ->
