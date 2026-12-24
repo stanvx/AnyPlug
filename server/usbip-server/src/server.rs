@@ -37,15 +37,20 @@ use usbip_core::protocol::{
     STATUS_ST_DEV_BUSY, STATUS_ST_DEV_ERR, STATUS_ST_NA, STATUS_ST_NODEV,
 };
 use usbip_core::secure::{server_pair, server_session, Mode, Verdict, WireReader, WireWriter};
+#[cfg(feature = "desktop")]
 use usbip_core::state::StateDir;
 use usbip_core::USBIP_VERSION;
 
+#[cfg(feature = "desktop")]
 use crate::api;
+#[cfg(feature = "desktop")]
 use crate::api_access::{self, ApiAccess, ApiOptions};
 use crate::bandwidth::BandwidthLimit;
+#[cfg(feature = "desktop")]
 use crate::discovery::{MdnsAdvertiser, MdnsBrowserImpl};
 use crate::exports::{ExportGuard, ExportRegistry};
 use crate::hotplug::{HotplugEvent, HotplugMonitor};
+#[cfg(feature = "desktop")]
 use crate::importer::build_remote_importer;
 use crate::metrics;
 use crate::outbox::WireSink;
@@ -120,6 +125,7 @@ pub struct Server {
     pub usb: Arc<UsbDeviceManager>,
     /// Devices in use by remote clients.
     pub exports: Arc<ExportRegistry>,
+    #[cfg(feature = "desktop")]
     pub mdns: Option<Arc<MdnsAdvertiser>>,
     pub config: ServerConfig,
     /// Missing only if unpaired clients are accepted anyway.
@@ -129,6 +135,7 @@ pub struct Server {
 }
 
 impl Server {
+    #[cfg(feature = "desktop")]
     /// Create a server using libusb.
     pub async fn new(config: ServerConfig) -> UsbIpResult<Self> {
         Self::with_manager(config, UsbDeviceManager::new()?)
@@ -153,6 +160,7 @@ impl Server {
         };
         let hotplug = usb.hotplug_source().map(HotplugMonitor::new).transpose()?;
         let usb = usb.with_allowlist(config.allowed_vid_pid.clone());
+        #[cfg(feature = "desktop")]
         let mdns = MdnsAdvertiser::new(&config.bind_address, config.port)
             .map_err(|e| info!("not advertising over mDNS: {}", e.kind()))
             .ok()
@@ -160,6 +168,7 @@ impl Server {
         Ok(Self {
             usb: Arc::new(usb),
             exports: ExportRegistry::new(),
+            #[cfg(feature = "desktop")]
             mdns,
             config,
             keyring,
@@ -173,6 +182,7 @@ impl Server {
         self.serve(self.bind().await?).await
     }
 
+    #[cfg(feature = "desktop")]
     /// Run the USB/IP server together with the REST API.
     pub async fn run_with_api(&self, options: ApiOptions) -> UsbIpResult<()> {
         let listener = self.bind().await?;
@@ -383,16 +393,18 @@ impl Server {
     /// Publish the current device list over mDNS. Failure is not fatal, since
     /// clients can always connect by address.
     async fn advertise(&self) {
-        let Some(mdns) = self.mdns.clone() else { return };
-        let usb = self.usb.clone();
-        let public = self.config.accepts_unpaired();
-        let published = spawn_blocking(move || {
-            let devices = public.then(|| usb.list_devices());
-            mdns.publish(devices.as_deref())
-        })
-        .await;
-        if let Ok(Err(e)) = published {
-            warn!("mDNS advertisement failed: {e}");
+        #[cfg(feature = "desktop")]
+        if let Some(mdns) = self.mdns.clone() {
+            let usb = self.usb.clone();
+            let public = self.config.accepts_unpaired();
+            let published = spawn_blocking(move || {
+                let devices = public.then(|| usb.list_devices());
+                mdns.publish(devices.as_deref())
+            })
+            .await;
+            if let Ok(Err(e)) = published {
+                warn!("mDNS advertisement failed: {e}");
+            }
         }
     }
 
@@ -401,6 +413,7 @@ impl Server {
         self.usb.list_devices()
     }
 
+    #[cfg(feature = "desktop")]
     /// Build the `AppState` shared by the REST API handlers.
     pub fn app_state(&self, api_port: u16) -> api::AppState {
         struct NoopBrowser;

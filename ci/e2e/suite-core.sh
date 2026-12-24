@@ -170,6 +170,26 @@ test_paired_plaintext_import() {
     client_detach "${HID_ID}"
 }
 
+# The device that the iOS app exports: no USB hardware on the server's side at
+# all, and the input comes from a script.
+test_virtual_gamepad() {
+    mkfifo "${T}/script" || fail "mkfifo"
+    # Keeps the pipe open, so that the script does not end.
+    exec 3<> "${T}/script"
+    SERVER_ACCESS="--virtual-gamepad ${T}/script" server_start
+    pair
+    client_connect 1-1
+    wait_until 15 attached_or_exited "${GAMEPAD_ID}" || fail "the gamepad did not appear on vhci_hcd within 15s"
+    _ev=$(need_node input "${GAMEPAD_ID}") || fail "no evdev node"
+    grep -q "AnyPlug Gamepad" /proc/bus/input/devices || fail "the input device has another name"
+    usbprobe gamepad "${T}/script" "${_ev}" 2>&1 | tee "${T}/gamepad.log"
+    grep -q 'seen on evdev' "${T}/gamepad.log" || fail "input through ${_ev}: $(tail -n 1 "${T}/gamepad.log")"
+    client_detach "${GAMEPAD_ID}"
+    client_connect 1-1
+    need_node input "${GAMEPAD_ID}" || fail "cannot import the gamepad again"
+    server_alive
+}
+
 # Reported, not gated. "direct" is the same gadget without USB/IP, so the
 # difference to "anyplug" is what AnyPlug costs.
 test_hid_latency() {

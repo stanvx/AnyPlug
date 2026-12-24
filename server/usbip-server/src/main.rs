@@ -11,6 +11,7 @@ use usbip_core::keyring::{Keyring, Role};
 use usbip_core::tailscale;
 use usbip_server::api_access::{self, ApiOptions};
 use usbip_server::usb_backend::{make_test_entry, FakeBackend};
+use usbip_server::virtual_gamepad::{run_script, Gamepad, GamepadBackend};
 use usbip_server::{metrics, pairing_cli, BandwidthLimit, Server, ServerConfig};
 
 #[derive(Parser, Debug, Clone, PartialEq)]
@@ -97,6 +98,11 @@ pub struct Cli {
     /// USB devices. Example: `--fake-devices 1-1:046d:c261 --fake-devices 1-2:8087:0024`.
     #[arg(long = "fake-devices", value_parser = parse_fake_device, value_name = "BUSID:VID:PID")]
     pub fake_devices: Vec<(String, u16, u16)>,
+
+    /// Export only a virtual gamepad, whose input is read from this file or
+    /// named pipe. For tests; `virtual_gamepad/script.rs` has the format
+    #[arg(long, value_name = "SCRIPT", conflicts_with = "fake_devices")]
+    pub virtual_gamepad: Option<std::path::PathBuf>,
 }
 
 impl Default for Cli {
@@ -336,7 +342,20 @@ async fn run() -> UsbIpResult<()> {
         per_client_bandwidth: None,
     };
 
-    let server = if cli.fake_devices.is_empty() {
+    let server = if let Some(script) = cli.virtual_gamepad {
+        let (backend, bus) = GamepadBackend::new();
+        let gamepad = Gamepad::new(0);
+        bus.plug(gamepad.clone());
+        std::thread::spawn(move || {
+            let played = std::fs::File::open(&script)
+                .map_err(|e| e.to_string())
+                .and_then(|file| run_script(&gamepad, std::io::BufReader::new(file)));
+            if let Err(e) = played {
+                tracing::error!("{}: {e}", script.display());
+            }
+        });
+        Server::with_backend(config.clone(), Box::new(backend)).await?
+    } else if cli.fake_devices.is_empty() {
         Server::new(config.clone()).await?
     } else {
         let entries: Vec<_> = cli

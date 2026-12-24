@@ -9,8 +9,10 @@ use std::sync::Arc;
 use usbip_core::error::UsbIpResult;
 use usbip_core::protocol::{ExportedDevice, UsbIpDeviceEntry};
 
+#[cfg(feature = "desktop")]
 use crate::api::DeviceLister;
 use crate::hotplug::HotplugSource;
+#[cfg(feature = "desktop")]
 use crate::libusb_backend::LibusbBackend;
 use crate::usb_backend::{UsbBackend, UsbSession};
 
@@ -23,6 +25,7 @@ pub struct UsbDeviceManager {
 
 impl UsbDeviceManager {
     /// Create with the default backend (libusb).
+    #[cfg(feature = "desktop")]
     pub fn new() -> UsbIpResult<Self> {
         Ok(Self::with_backend(Box::new(LibusbBackend::new()?)))
     }
@@ -75,6 +78,7 @@ impl UsbDeviceManager {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl DeviceLister for UsbDeviceManager {
     fn list_devices(&self) -> Vec<UsbIpDeviceEntry> {
         self.list_devices()

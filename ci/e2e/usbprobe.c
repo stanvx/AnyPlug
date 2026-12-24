@@ -6,6 +6,7 @@
  *   usbprobe hid-out  HIDG HIDRAW COUNT          output reports, host -> gadget
  *   usbprobe hid-key  HIDG EVENT                 a key press arrives via evdev
  *   usbprobe latency  HIDG HIDRAW COUNT LABEL    prints two JSON lines
+ *   usbprobe gamepad  SCRIPT EVENT               the virtual gamepad on evdev
  *   usbprobe poweroff                            ends the VM
  *   usbprobe tty      TXDEV RXDEV BYTES          serial data, one direction
  *
@@ -21,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <termios.h>
 #include <time.h>
@@ -96,6 +98,12 @@ static void send_hidraw(int fd, const uint8_t *buf, size_t len, const char *what
 
 	if (n != (ssize_t)len)
 		die("%s: write returned %zd: %s", what, n, n < 0 ? strerror(errno) : "short write");
+}
+
+static void send_all(int fd, const char *text)
+{
+	if (write(fd, text, strlen(text)) != (ssize_t)strlen(text))
+		die("write: %s", strerror(errno));
 }
 
 static size_t recv_report(int fd, uint8_t *buf, size_t cap, const char *what)
@@ -357,6 +365,116 @@ static void tty_copy(const char *tx_path, const char *rx_path, size_t total)
 	close(rx);
 }
 
+static void recv_event(int fd, struct input_event *ev)
+{
+	recv_report(fd, (uint8_t *)ev, sizeof(*ev), "imported evdev");
+}
+
+struct expected {
+	uint16_t type, code;
+	int32_t value;
+};
+
+static void expect_events(int fd, const char *what, const struct expected *want, size_t count)
+{
+	struct input_event ev;
+	size_t i = 0;
+
+	while (i <= count) {
+		recv_event(fd, &ev);
+		if (ev.type == EV_MSC)
+			continue;
+		if (i < count && (ev.type != want[i].type || ev.code != want[i].code ||
+				  ev.value != want[i].value))
+			die("%s: event %zu is %u/0x%x=%d, expected %u/0x%x=%d", what, i, ev.type,
+			    ev.code, ev.value, want[i].type, want[i].code, want[i].value);
+		if (i == count && ev.type != EV_SYN)
+			die("%s: unexpected event %u/0x%x=%d", what, ev.type, ev.code, ev.value);
+		i++;
+	}
+}
+
+#define HAS(bits, n) ((bits)[(n) / 8] >> ((n) % 8) & 1)
+
+/*
+ * The capabilities are those that Linux games expect of a gamepad, and exactly
+ * the events that the script causes arrive: nothing more, nothing less.
+ */
+static void gamepad(const char *script, const char *event)
+{
+	static const uint16_t keys[] = { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT,
+					 BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR };
+	static const char *const names[] = { "a", "b", "x", "y", "lb", "rb", "select", "start",
+					     "home", "ls", "rs" };
+	static const struct { uint16_t code; int32_t min, max; } axes[] = {
+		{ ABS_X, -32768, 32767 }, { ABS_Y, -32768, 32767 }, { ABS_RX, -32768, 32767 },
+		{ ABS_RY, -32768, 32767 }, { ABS_Z, 0, 1023 }, { ABS_RZ, 0, 1023 },
+		{ ABS_HAT0X, -1, 1 }, { ABS_HAT0Y, -1, 1 },
+	};
+	static const struct { const char *line; size_t count; struct expected want[9]; } steps[] = {
+		{ "lx=-32768 ly=32767 rx=20000 ry=-20000 lt=1023 rt=600 up right\n", 8,
+		  { { EV_ABS, ABS_HAT0X, 1 }, { EV_ABS, ABS_HAT0Y, -1 }, { EV_ABS, ABS_X, -32768 },
+		    { EV_ABS, ABS_Y, 32767 }, { EV_ABS, ABS_RX, 20000 },
+		    { EV_ABS, ABS_RY, -20000 }, { EV_ABS, ABS_Z, 1023 }, { EV_ABS, ABS_RZ, 600 } } },
+		{ "\n", 8,
+		  { { EV_ABS, ABS_HAT0X, 0 }, { EV_ABS, ABS_HAT0Y, 0 }, { EV_ABS, ABS_X, 0 },
+		    { EV_ABS, ABS_Y, 0 }, { EV_ABS, ABS_RX, 0 }, { EV_ABS, ABS_RY, 0 },
+		    { EV_ABS, ABS_Z, 0 }, { EV_ABS, ABS_RZ, 0 } } },
+		{ "a lx=30000\n", 2, { { EV_KEY, BTN_A, 1 }, { EV_ABS, ABS_X, 30000 } } },
+		{ "\n", 2, { { EV_KEY, BTN_A, 0 }, { EV_ABS, ABS_X, 0 } } },
+	};
+	int out = open(script, O_WRONLY), ev = open_dev(event);
+	uint8_t bits[KEY_MAX / 8 + 1] = { 0 };
+	struct input_absinfo info;
+	struct expected want;
+	char line[32];
+	size_t i, set = 0;
+	int down;
+
+	if (out < 0)
+		die("open %s: %s", script, strerror(errno));
+	if (ioctl(ev, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) < 0)
+		die("EVIOCGBIT: %s", strerror(errno));
+	for (i = 0; i <= KEY_MAX; i++)
+		set += HAS(bits, i);
+	for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+		if (!HAS(bits, keys[i]))
+			die("button 0x%x is missing", keys[i]);
+	if (set != i)
+		die("%zu buttons, expected %zu", set, i);
+	for (i = 0; i < sizeof(axes) / sizeof(axes[0]); i++) {
+		if (ioctl(ev, EVIOCGABS(axes[i].code), &info) < 0)
+			die("EVIOCGABS: %s", strerror(errno));
+		if (info.minimum != axes[i].min || info.maximum != axes[i].max)
+			die("axis 0x%x: %d to %d", axes[i].code, info.minimum, info.maximum);
+	}
+	usleep(200000); /* the first report, which has nothing new in it */
+	drain(ev);
+
+	for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+		for (down = 1; down >= 0; down--) {
+			snprintf(line, sizeof(line), "%s\n", down ? names[i] : "");
+			send_all(out, line);
+			want = (struct expected){ EV_KEY, keys[i], down };
+			expect_events(ev, names[i], &want, 1);
+		}
+	for (i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		send_all(out, steps[i].line);
+		expect_events(ev, "axes", steps[i].want, steps[i].count);
+	}
+	/* Presses that last no time at all. */
+	for (i = 0; i < 200; i++) {
+		send_all(out, "x|\n");
+		want = (struct expected){ EV_KEY, BTN_X, 1 };
+		expect_events(ev, "tap", &want, 1);
+		want.value = 0;
+		expect_events(ev, "tap", &want, 1);
+	}
+	printf("gamepad: all buttons, axes and 200 taps seen on evdev\n");
+	close(out);
+	close(ev);
+}
+
 static long parse_count(const char *s)
 {
 	long n = strtol(s, NULL, 10);
@@ -376,6 +494,8 @@ int main(int argc, char **argv)
 		hid_out(open_dev(argv[2]), open_dev(argv[3]), parse_count(argv[4]));
 	else if (!strcmp(cmd, "hid-key") && argc == 4)
 		hid_key(open_dev(argv[2]), open_dev(argv[3]));
+	else if (!strcmp(cmd, "gamepad") && argc == 4)
+		gamepad(argv[2], argv[3]);
 	else if (!strcmp(cmd, "latency") && argc == 6)
 		latency(open_dev(argv[2]), open_dev(argv[3]), parse_count(argv[4]), argv[5]);
 	else if (!strcmp(cmd, "tty") && argc == 5)

@@ -45,7 +45,7 @@ chmod 755 "${ROOT}/bin/busybox"
 # a confusing test failure in the VM.
 APPLETS=(
     awk basename cat cp cut dd dmesg echo grep head ip killall ln ls
-    mkdir mount printf readlink rm rmdir sed sh sha256sum sleep sort
+    mkdir mkfifo mount printf readlink rm rmdir sed sh sha256sum sleep sort
     sync tail tee timeout tr true umount uname wc
 )
 AVAILABLE="$("${BUSYBOX}" --list)"

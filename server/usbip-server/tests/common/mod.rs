@@ -19,7 +19,7 @@ use usbip_core::protocol::{encode_import_request, OpCommon, UsbIpDeviceEntry, OP
 use usbip_core::urb::{CmdSubmit, CmdUnlink, RetSubmit, RetUnlink, UrbHeader};
 use usbip_core::wire::{encode_submit, Reply, ReplyReader};
 use usbip_core::Direction;
-use usbip_server::{FakeBackend, FakeDevice, Server, ServerConfig};
+use usbip_server::{FakeBackend, FakeDevice, Server, ServerConfig, UsbBackend};
 
 pub const GET_DEVICE_DESCRIPTOR: [u8; 8] = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00];
 pub const DESCRIPTOR: [u8; 18] =
@@ -33,7 +33,7 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    pub async fn start(config: ServerConfig, backend: FakeBackend) -> Self {
+    pub async fn start(config: ServerConfig, backend: impl UsbBackend + 'static) -> Self {
         let state = tempfile::tempdir().unwrap();
         let config = ServerConfig {
             bind_address: "127.0.0.1".into(),

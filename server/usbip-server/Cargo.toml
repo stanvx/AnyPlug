@@ -8,10 +8,34 @@ description = "USB/IP server — exports USB devices over the network"
 [[bin]]
 name = "usbip-server"
 path = "src/main.rs"
+required-features = ["desktop"]
 
 [[bin]]
 name = "usbip-bench"
 path = "src/bin/benchmark.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+# Everything a server on a computer has: devices through libusb, the REST API,
+# mDNS, and the command line. Without it the crate is the protocol server alone,
+# for devices that the program itself provides; the iOS app uses it that way.
+desktop = [
+    "dep:axum",
+    "dep:chrono",
+    "dep:clap",
+    "dep:mdns-sd",
+    "dep:rusb",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:toml",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:tracing-subscriber",
+    "dep:usbip-client",
+    "dep:utoipa",
+    "dep:utoipa-swagger-ui",
+]
 
 [dependencies]
 usbip-core = { path = "../../shared/usbip-core" }
@@ -19,23 +43,23 @@ zerocopy = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
-rusb = { workspace = true }
-mdns-sd = { workspace = true }
-clap = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true, features = ["env-filter"] }
+rusb = { workspace = true, optional = true }
+mdns-sd = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 anyhow = "1"
 gethostname = "0.4"
-serde = { workspace = true }
-serde_json = { workspace = true }
-toml = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
 uuid.workspace = true
-axum = { version = "0.8", features = ["ws"] }
-tower-http = { version = "0.6", features = ["cors"] }
+axum = { version = "0.8", optional = true, features = ["ws"] }
+tower-http = { version = "0.6", optional = true, features = ["cors"] }
 futures = { workspace = true }
-utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-swagger-ui = { version = "9", features = ["axum", "reqwest"] }
-chrono = { workspace = true }
-tower = { workspace = true }
+utoipa = { version = "5", optional = true, features = ["axum_extras"] }
+utoipa-swagger-ui = { version = "9", optional = true, features = ["axum", "reqwest"] }
+chrono = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
 prometheus = { version = "0.13", features = ["process"] }
 
 # Unix-only: --bind-iface uses getifaddrs from libc.
@@ -45,7 +69,7 @@ libc = "0.2"
 # Linux-only: importing needs the vhci-hcd kernel driver. macOS and Windows
 # builds use the `UnsupportedImporter` stub.
 [target.'cfg(target_os = "linux")'.dependencies]
-usbip-client = { path = "../../client/usbip-client" }
+usbip-client = { path = "../../client/usbip-client", optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
