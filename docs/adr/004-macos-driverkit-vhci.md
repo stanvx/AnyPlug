@@ -21,7 +21,7 @@ The first version of this ADR said that macOS offers nothing comparable, that
 user space cannot create USB devices, and that a DriverKit extension with a
 Swift daemon was therefore needed. That was wrong:
 
-- Since macOS 10.15.4, the public IOUSBHost framework has
+- Since macOS 10.15, the public IOUSBHost framework has
   [`IOUSBHostControllerInterface`](https://developer.apple.com/documentation/iousbhost/iousbhostcontrollerinterface).
   A process describes a controller, receives the commands and transfers of the
   kernel, and answers them. The kernel enumerates the devices, and the drivers
@@ -107,8 +107,8 @@ Nothing here has run on a Mac. These points need checking there first:
 
 - **DriverKit extension:** has no public way to provide a USB host controller,
   and would need entitlements, a system extension and user approval as well.
-- **Kernel extension:** needs reduced security on Apple silicon, and Apple is
-  removing support.
+- **Kernel extension:** needs reduced security settings on Apple silicon, and
+  Apple advises against new ones.
 - **Swift or Objective-C shim:** could not be compiled or checked at all without
   a Mac, and would need a foreign function interface in both directions.
 - **Using one of the existing clients:** usbip-macos had no license when we
