@@ -19,10 +19,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A device attached to a virtual port. Dropping it detaches the device.
 pub(crate) struct Attachment {
-    vhci: Arc<dyn VhciBackend>,
-    port: VhciPort,
+    pub(crate) vhci: Arc<dyn VhciBackend>,
+    pub(crate) port: VhciPort,
     /// Relays between the driver and the encrypted connection, if there is one.
-    relay: Option<JoinHandle<()>>,
+    pub(crate) relay: Option<JoinHandle<()>>,
 }
 
 impl Attachment {
@@ -35,6 +35,9 @@ impl Attachment {
         busid: &str,
         config: &ClientConfig,
     ) -> UsbIpResult<(UsbIpDeviceEntry, Self)> {
+        if vhci.connects_itself() {
+            return crate::dialed::attach(vhci, addr, busid, config).await;
+        }
         let mut connection = Connection::open(addr, config).await?;
         let entry = connection.import(busid).await?;
 
@@ -105,7 +108,7 @@ impl Drop for Attachment {
     }
 }
 
-struct AbortOnDrop(Option<JoinHandle<()>>);
+pub(crate) struct AbortOnDrop(pub(crate) Option<JoinHandle<()>>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

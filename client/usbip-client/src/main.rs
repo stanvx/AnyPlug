@@ -5,6 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
@@ -266,9 +267,5 @@ async fn connect(client: Client, server: SocketAddr, busid: &str) -> UsbIpResult
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
-    Ok(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-}
+#[cfg(windows)]
+use usbip_client::console::termination_signal;

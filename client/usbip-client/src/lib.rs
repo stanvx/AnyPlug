@@ -1,10 +1,14 @@
 mod attachment;
 pub mod client;
 mod connection;
+#[cfg(windows)]
+pub mod console;
 #[cfg(unix)]
 pub mod daemon;
+mod dialed;
 pub mod discovery;
 mod imported;
+mod loopback_relay;
 pub mod reconnect;
 pub mod vhci;
 
