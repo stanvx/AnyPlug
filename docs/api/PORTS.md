@@ -21,6 +21,10 @@ traverses this port.
 **Who listens:** `usbip-server` binds this port. A single TCP connection per
 imported device.
 
+**Address:** all IPv4 and IPv6 addresses by default. `--bind` selects one,
+`--bind-iface` an interface, `--tailscale` this machine's Tailscale address
+([TAILSCALE.md](../TAILSCALE.md)). The API port uses the same address.
+
 **CLI flag:** `--port` / `-p`
 
 ```
@@ -62,6 +66,7 @@ usbip-server --api-port 3241
 - `POST /api/connect` — import a device from a remote server
 - `POST /api/disconnect` — release an imported device
 - `POST /api/scan` — discover USB/IP servers on the LAN
+- `POST /api/scan/tailscale` — discover USB/IP servers in the tailnet
 - `WS   /api/events` — real-time event stream (latency, connect/disconnect)
 
 **Firewall:**
@@ -83,8 +88,10 @@ services. Lets clients discover servers without manual IP configuration.
 `_usbip._tcp.local` with TXT records containing device info.
 
 **Note:** mDNS is link-local — it does not cross VLANs, subnets, or
-enterprise Wi-Fi access points. For cross-subnet operation, use a direct IP
-connection (wire port) or configure an mDNS gateway/reflector.
+enterprise Wi-Fi access points. For cross-subnet operation, connect by host name
+or IP address, use `usbip-client discover --tailscale`, or configure an mDNS
+gateway/reflector. The port is shared with other programs, such as Sunshine
+([MOONLIGHT.md](../MOONLIGHT.md)).
 
 **Firewall:**
 - Linux: `sudo ufw allow 5353/udp`

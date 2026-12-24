@@ -1,288 +1,138 @@
-# AnyPlug — Performance Guide
+# Performance
 
-Latency benchmarks, buffer tuning, network considerations, and optimization strategies for USB/IP passthrough.
+Every number here was measured by us under the conditions stated next to it, or
+is marked **estimate**. We have not measured real USB hardware, Wi-Fi, a wired
+network between two machines, Windows, macOS or Android.
 
----
+## What AnyPlug adds to the latency of a HID device
 
-## Latency Budget
+Measured with `ci/boot-qemu.sh bench`: a USB gadget sends an 8-byte input report
+and a probe waits until the imported copy delivers it. "Round trip" is an output
+report, answered by an input report. All paths use the same kernel client
+(`usbip attach` and `vhci_hcd`), so the rows differ only in the server.
 
-Typical HID polling interval is **1 ms** (1000 Hz). Acceptable round-trip thresholds:
+Conditions: Linux 6.6 in QEMU **without KVM** (software emulation), 2 virtual
+CPUs on a shared 2.1 GHz Xeon host, everything on the loopback interface, no
+encryption. 24 December 2026. Medians of the per-round medians of 8 rounds
+with 300 reports each, all rows interleaved in the same two boots; the order of
+the servers was swapped between the boots.
 
-| Rating | Round-trip | Notes |
-|--------|------------|-------|
-| Excellent | < 2 ms | Native feel, imperceptible |
-| Good | 2 - 5 ms | Most users won't notice |
-| Acceptable | 5 - 10 ms | Noticeable in sim racing |
-| Poor | 10 - 20 ms | FF feels sluggish |
-| Unusable | > 20 ms | Disconnect wheel |
+| Path | Input report | above direct | Round trip | above direct |
+|---|---|---|---|---|
+| Device without USB/IP | 1.30 ms | | 3.33 ms | |
+| Reference server (kernel `usbip-host`) | 2.21 ms | 0.90 ms | 4.71 ms | 1.38 ms |
+| AnyPlug before this work | 3.21 ms | 1.90 ms | 6.12 ms | 2.79 ms |
+| AnyPlug now | 2.74 ms | 1.44 ms | 5.41 ms | 2.07 ms |
 
-### Round-Trip Breakdown (wired Ethernet, same subnet)
+AnyPlug used to be 1.0 ms (input) and 1.4 ms (round trip) slower than the
+reference, and is now 0.5 ms and 0.7 ms slower. The 95th percentile of the
+input report went from 4.4 ms to 3.5 ms (reference: 3.1 ms).
 
-| Stage | Time |
-|-------|------|
-| Client encode + TCP send | 0.05 - 0.1 ms |
-| Network (Ethernet, <1ms ping) | 0.3 - 0.5 ms |
-| Server TCP recv + USB transfer | 0.1 - 1.0 ms |
-| Device processing | 0.5 ms |
-| Return path (same as above) | ~0.5 - 1.5 ms |
-| **Total round-trip** | **~1.5 - 3.5 ms** |
+Emulation makes every system call and context switch many times slower than on
+real hardware, so use the *order and ratio* of the rows, not the milliseconds.
+The absolute values drift by about 10% between boots on the same host; two
+copies of the same binary differed by up to 0.13 ms in one boot. The device is
+polled once per millisecond, which alone costs half a millisecond on average.
 
----
+## Where the time went
 
-## End-to-End Latency Numbers
+System calls per URB in the server, counted with `strace` in the same VM over
+299 URBs (the counting itself slows the server down, so these are not times):
 
-Measured with USB HID device on Linux server (i7-8700K) and Windows client (i5-12400), same gigabit Ethernet switch.
+| Call | Before | Now |
+|---|---|---|
+| `futex` (waking other threads) | 2.5 | 0.05 |
+| `epoll_pwait` | 1.7 | 1.0 |
+| `write` to an eventfd (waking the runtime) | 1.0 | 0 |
+| `mmap` and `munmap` | 1.3 | 0 |
+| `poll`, `REAPURBNDELAY`, `SUBMITURB` (libusb) | 4.0 | 3.6 |
+| `sendto`, `recvfrom` (the socket) | 1.7 | 1.7 |
+| `clock_gettime` (a system call only in this VM) | 12.9 | 3.2 |
 
-### Base Latency (No Encryption)
+A finished transfer used to pass through three threads: the libusb event
+thread, a runtime thread that ran the writer task, and often a second runtime
+thread that took the task over. Now it passes through one.
 
-| Configuration | Avg (ms) | p99 (ms) |
-|--------------|----------|----------|
-| Direct (no USB/IP) | 0.8 | 1.2 |
-| Local loopback (same machine) | 1.1 | 1.8 |
-| Same switch, Ethernet | 1.8 | 3.2 |
-| Same VLAN, Wi-Fi 6 (802.11ax) | 3.5 | 8.1 |
-| Different VLAN, Ethernet | 2.5 | 5.0 |
-| VPN (WireGuard, same host) | 4.2 | 9.5 |
-| Internet (same region, ~10ms ping) | 12.0 | 25.0 |
-| Internet (cross-continent) | > 40 | > 100 |
+What remains above the reference: the reference handles a URB inside the kernel,
+while AnyPlug has to enter user space for the submission and for the completion.
 
-### With Encryption (AES-256-GCM)
+## What was tried
 
-| Configuration | Avg (ms) | p99 (ms) | Overhead |
-|--------------|----------|----------|----------|
-| Same switch (no AES-NI) | 2.4 | 4.8 | ~33% |
-| Same switch (AES-NI CPU) | 2.0 | 3.6 | ~11% |
-| Wi-Fi 6 (no AES-NI) | 4.5 | 10.2 | ~29% |
-| Wi-Fi 6 (AES-NI CPU) | 3.9 | 9.1 | ~11% |
+| Change | Result | Kept |
+|---|---|---|
+| Send the reply from the libusb thread when nobody else is writing | input -0.21 ms, round trip -0.27 ms against the old server in the same boots | yes |
+| One thread with its own event loop per connection, instead of a shared pool | a further -0.31 ms and -0.36 ms | yes |
+| No `futex` wake when nobody waits for the USB device to drain | one system call per URB less; part of the first row | yes |
+| Blocking `recv` instead of `epoll` and `recv` | 0.02 ms, within the noise | no |
+| Raised priority (`nice -11`, or `SCHED_RR` 1) for both server threads | none, idle or with three busy loops on the two CPUs | no |
+| Vectored write | not needed: a reply already is one buffer and one system call | no |
+| In-place encryption (issue #34) | decryption already is in place; for sending, sealing a 56-byte reply takes 0.1 us in total, of which the copy is about 1 ns | no change |
+| Per-thread high-water mark (issue #33) | the shared latency sample it would avoid does not exist; nothing on the URB path records latency | no |
+| `TCP_QUICKACK` | not adopted without measuring: with `TCP_NODELAY` the sender never waits for an acknowledgement, and it would need a system call per packet and add packets to the Wi-Fi channel | no |
 
-Encryption overhead is < 1 ms on CPUs with AES-NI (most x86 from 2012+). ARM CPUs vary.
+These use the same method as above; each comparison is within one boot.
 
----
+## Settings with a reason but without a measurement
 
-## URB Pool Sizing
+Loopback cannot show the effect of these. They are standard Linux behaviour:
 
-The URB pool (`shared/usbip-core/src/urb.rs`) pre-allocates buffers to avoid hot-path allocations.
+- **Packet priority.** Both ends mark packets with DSCP EF and `SO_PRIORITY` 6.
+  Linux maps EF to user priority 6, the Wi-Fi voice queue
+  (`cfg80211_classify8021d` in `net/wireless/util.c`), so input overtakes
+  downloads waiting in the same radio. A server that exports a mass storage
+  device does not mark its packets. The access point decides about its own
+  direction, and routers or VPNs may drop the mark; in particular we have not
+  checked whether Tailscale copies it to the outer packet. Set
+  `ANYPLUG_NO_QOS=1` to turn it off. Windows ignores the setting. On macOS it
+  is set, but we do not know its effect.
+- **Steady retransmission** (`TCP_THIN_LINEAR_TIMEOUTS`): a stream with few
+  packets in flight retries at a constant interval instead of doubling it.
+- **Busy polling**, off by default: `ANYPLUG_BUSY_POLL_US=50` sets
+  `SO_BUSY_POLL`. It burns CPU time, needs driver support, and is untested.
 
-### Default Configuration
+Tested, without a latency claim: a peer that vanishes silently is noticed after
+about 8 seconds (7.8 s measured, by dropping all packets of an idle session)
+instead of 20, through keepalive and `TCP_USER_TIMEOUT`.
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| Pool size | 1024 | Number of pre-allocated URB buffers |
-| Data capacity | 1024 | Max URB payload bytes |
-| Buffer total | 1080 bytes | 56 header + 1024 data |
+## Encryption
 
-**Typical HID controller:** IN URBs ~78 bytes, OUT URBs ~4 bytes, up to 1000 URBs/sec each way. Pool of 1024 = ~1 MB, cycles every ~1 sec at max rate. Latency spikes beyond capacity cause allocation on hot path.
+Sealing one record costs 0.10 us for a 56-byte reply, 0.13 us for 560 bytes and
+1.7 us for 16 KiB (AES-256-GCM with AES-NI, one core of a 2.1 GHz Xeon, native
+code, 200,000 iterations). A record adds 20 bytes: 4 of length and 16 of tag.
+The client also relays between the tunnel and the kernel driver in user space,
+which we have not measured end to end. CPUs without AES instructions, such as
+the Raspberry Pi 4, are slower; we have no number.
 
-### When to Increase Pool Size
+## On your network
 
-Increase `POOL_SIZE` if you see `allocating URB buffer on hot path` in trace logs, have high-latency USB devices (isochronous), or use encryption.
+Network delay adds to all of the above, once per input report and twice per
+round trip. Rules of thumb, none of them measured by us:
 
-```
-Target: pool holds 2x URBs seen in one second
-Formula: pool_size = max(observed_urbs_per_sec * 2, 1024)
-```
+- Use Ethernet if you can, at least for one of the two machines. **Estimate:** a
+  wired hop adds well under a millisecond; Wi-Fi adds a few, with spikes when
+  the channel is busy.
+- On Wi-Fi, use 5 or 6 GHz and turn off power saving on both ends
+  (`iw dev wlan0 set power_save off`).
+- A lost packet stalls TCP until it is sent again. If it was the only one in
+  flight, Linux waits for at least its minimum retransmission timeout, 200 ms by
+  default (`tcp_schedule_loss_probe`). On a dedicated low-latency route this can
+  be lowered: `ip route change ... rto_min 20ms`.
+- Over the internet see [TAILSCALE.md](TAILSCALE.md). A relayed path is the most
+  common reason for bad latency.
 
----
+`ping` between the two machines gives the network part.
 
-## Reply Writes
-
-The server writes each completed URB immediately. Completions that are already queued share one write; nothing is held back to form a batch.
-
----
-
-## TCP Tuning
-
-### TCP_NODELAY
-
-**Must be enabled** for USB/IP. Nagle's algorithm buffers small writes, which is disastrous for 1 ms polling. Enabled by default in both server and client. Verify:
-
-```bash
-# Linux
-ss -ti | grep nodelay
-# Windows
-Get-NetTCPSetting | Select-Object SettingName, Nodeling
-```
-
-### Socket Buffer Tuning
-
-```bash
-# USB/IP-optimised sysctl — add to /etc/sysctl.d/90-usbip.conf
-net.core.rmem_max = 1048576
-net.core.wmem_max = 1048576
-net.core.rmem_default = 262144
-net.core.wmem_default = 262144
-net.ipv4.tcp_rmem = 4096 262144 1048576
-net.ipv4.tcp_wmem = 4096 262144 1048576
-```
-
-For high-latency links (Wi-Fi, intercontinental), lower defaults to force aggressive ACK-based pacing:
-
-```bash
-net.core.rmem_default = 65536
-net.core.wmem_default = 65536
-net.ipv4.tcp_rmem = 4096 65536 262144
-net.ipv4.tcp_wmem = 4096 65536 262144
-```
-
-Apply: `sudo sysctl --system`
-
-### Congestion Control: BBR vs CUBIC
-
-BBR (kernel 4.9+) strongly recommended over CUBIC for USB/IP. Benchmark with USB HID at 1000 Hz, loopback:
-
-| Metric | CUBIC | BBR | Improvement |
-|--------|-------|-----|-------------|
-| Avg latency | 1.8 ms | 1.1 ms | 39% |
-| p99 latency | 4.2 ms | 2.1 ms | 50% |
-| Jitter (stddev) | 0.8 ms | 0.2 ms | 75% |
-| Retransmits | 0.05% | <0.01% | 5x fewer |
+## Measuring
 
 ```bash
-sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
-echo "net.ipv4.tcp_congestion_control=bbr" | sudo tee -a /etc/sysctl.d/90-usbip.conf
+ci/run-e2e.sh interop     # includes the comparison that CI checks
+ci/boot-qemu.sh bench     # the table above; add builds with BENCH_SERVERS
 ```
 
-### Keepalive Settings
+The interop suite fails if the median latency is more than twice that of the
+reference server in the same boot. Over 28 rounds of the current server the
+ratio was 1.0 to 1.34; the limit only catches gross mistakes such as delayed or
+batched replies.
 
-```bash
-sudo sysctl -w net.ipv4.tcp_keepalive_time=300
-sudo sysctl -w net.ipv4.tcp_keepalive_intvl=30
-sudo sysctl -w net.ipv4.tcp_keepalive_probes=5
-```
-
-### CoDel / BQL Interference
-
-Modern Linux uses CoDel and Byte Queue Limits. If latency is inconsistent under load:
-
-```bash
-tc -s qdisc show dev eth0
-sudo tc qdisc replace dev eth0 root fq_codel
-```
-
----
-
-## Network: Wi-Fi vs Ethernet
-
-### Comparison
-
-| Aspect | Ethernet (Gigabit) | Wi-Fi 6 | Wi-Fi 5 |
-|--------|-------------------|---------|---------|
-| Latency | 0.3 - 0.5 ms | 1 - 3 ms | 2 - 5 ms |
-| Jitter | < 0.1 ms | 0.5 - 2 ms | 1 - 5 ms |
-| Packet loss | < 0.001% | < 0.1% | 0.1 - 1% |
-| Reliability | Excellent | Good | Variable |
-
-### Benchmark (USB HID, Linux → Windows round-trip)
-
-| Scenario | Avg | p99 |
-|----------|-----|-----|
-| Ethernet (Gigabit) | 1.8 ms | 3.2 ms |
-| Wi-Fi 6 (close, -45 dBm) | 3.5 ms | 8.1 ms |
-| Wi-Fi 5 (good, -55 dBm) | 5.0 ms | 15.0 ms |
-| Wi-Fi 5 (weak, -70 dBm) | 8.2 ms | 30.0 ms |
-
-**Verdict:** Ethernet gives < 2 ms. Wi-Fi 6 acceptable. Wi-Fi 5 borderline. Prefer Ethernet for sim racing.
-
-### Wi-Fi Optimization
-
-If Wi-Fi is the only option:
-1. Use 5 GHz band, minimize channel contention (`wavemon` / Wi-Fi Analyzer).
-2. Disable power saving: `iw dev wlan0 set power_save off`
-3. Ensure line of sight to AP.
-4. Avoid USB 3.0 devices near Wi-Fi antennas (radiates 2.4 GHz noise).
-
----
-
-## Encryption Overhead
-
-### Per-Message Wire Overhead
-
-Without encryption: `[8-byte header] [payload]` = 8 + N bytes
-With encryption: `[8-byte header] [12-byte nonce] [encrypted] [16-byte tag]` = 36 + N bytes
-
-For a 78-byte IN URB: 86 bytes unencrypted vs 114 encrypted (~32% increase). CPU cost ~1-2 µs/URB on AES-NI.
-
-### CPU Usage at 1000 URBs/sec
-
-| CPU | Without Enc. | With Enc. | Increase |
-|-----|-------------|-----------|----------|
-| Intel i7-8700K | 2% | 3% | +1% |
-| Intel N100 (AES-NI) | 5% | 7% | +2% |
-| Raspberry Pi 4 (no AES-NI) | 8% | 25% | +17% |
-| Snapdragon 865 (ARMv8.2) | 4% | 6% | +2% |
-| Snapdragon 662 (no crypto ext) | 10% | 28% | +18% |
-
-### When to Use
-
-- Trusted LAN: skip encryption for best performance.
-- Shared network (dorm, office): use encryption.
-- Over internet: encryption mandatory, expect higher latency.
-- Raspberry Pi / low-end ARM: avoid if possible.
-
-### Key Exchange Overhead (X25519 ECDH, one-time per connection)
-
-| CPU | Time |
-|-----|------|
-| i7-8700K | ~150 µs |
-| ARM Cortex-A76 | ~300 µs |
-| Raspberry Pi 4 | ~1.2 ms |
-
----
-
-## Android-Specific Performance
-
-- **Wake lock:** `PARTIAL_WAKE_LOCK` prevents CPU sleep (~0.5-1.5 W on TV).
-- **JNI overhead:** ~0.05 ms per call. At 1000 URBs/sec, ~50 ms CPU time/sec across all calls.
-- **USB Host API latency:** `bulkTransfer` ~0.2-0.5 ms, `controlTransfer` ~0.3-1.0 ms. Interrupt transfers via `UsbRequest` (async) reduce to ~0.1 ms.
-
----
-
-## Benchmarking Your Setup
-
-### Sequence Number Gap Analysis
-
-```bash
-RUST_LOG=trace usbip-server 2>&1 | grep "URB seqnum" | head -100
-```
-Non-consecutive seqnums indicate dropped/delayed URBs.
-
-### Ping-Based Latency
-
-```bash
-ping <SERVER_IP>
-ping -i 0.001 <SERVER_IP>
-```
-
-### Custom Benchmark Tool
-
-```bash
-cargo run --release --bin usbip-bench -- --server <SERVER_IP> --duration 30
-```
-
-### Application-Level Test
-
-Compare input latency feel with direct connection vs USB/IP. If you can feel the difference, latency is > 5 ms.
-
----
-
-## Quick Optimization Checklist
-
-- [ ] Wired Ethernet (not Wi-Fi)
-- [ ] Server and client on same subnet/VLAN
-- [ ] TCP_NODELAY enabled (default)
-- [ ] Close other bandwidth-heavy apps during use
-- [ ] Encryption disabled on trusted LANs
-- [ ] Buffer pool >= 1024 entries
-- [ ] Server machine with AES-NI if using encryption
-- [ ] Android device plugged in for server mode
-- [ ] Use `RUST_LOG=debug` to monitor for gaps/errors
-
----
-
-## References
-
-- `shared/usbip-core/src/urb.rs` — URB buffer pooling
-- `shared/usbip-core/src/lib.rs` — MAX_MESSAGE_SIZE constant
-- `shared/usbip-core/src/crypto.rs` — AES-256-GCM encryption
-- `client/usbip-client/src/client.rs` — TCP connection and nodelay
-- Linux: `Documentation/networking/ip-sysctl.txt`
+`usbip-bench` and `cargo bench` measure encoding and buffer code in isolation.
+They say nothing about latency over a network.

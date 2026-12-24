@@ -1,0 +1,71 @@
+# Using AnyPlug over the internet with Tailscale
+
+[Tailscale](https://tailscale.com) connects your machines in a private,
+encrypted network. AnyPlug needs no open router port and no account of its own:
+install Tailscale on both machines and use the Tailscale name of the server.
+
+**Status:** tested with made-up `tailscale status` output only. Nobody has run
+this against a live tailnet yet.
+
+## Server
+
+```bash
+usbip-server --tailscale --no-confirm
+```
+
+`--tailscale` listens on this machine's Tailscale address only, for the USB/IP
+port as well as the API and metrics ports. Machines on the local network cannot
+connect. If Tailscale is not connected the server exits instead of listening
+somewhere else; let the service manager restart it. It does not work with
+userspace networking, where the machine has no Tailscale network interface.
+
+Everyone in your tailnet whom the access rules allow to reach TCP port 3240 can
+import the devices. Narrow the rules if you share the tailnet.
+
+Tailscale already encrypts the traffic, so `--encrypt` is not needed.
+
+## Client
+
+```bash
+usbip-client discover --tailscale
+usbip-client list couch-pc
+usbip-client connect couch-pc 1-1
+```
+
+`discover --tailscale` asks the Tailscale client on this machine for its peers
+(`tailscale status --json`), sends the online ones a USB/IP device list request
+on port 3240 (`--port` for another one) and shows those that answer. Each has 2
+seconds, 16 are asked at a time. Peer data goes nowhere else.
+
+The REST API offers the same as `POST /api/scan/tailscale`. Unlike the other
+endpoints it cannot be read by web pages from other origins, since it reveals
+names in your tailnet.
+
+The daemon accepts names as well:
+
+```toml
+[[connections]]
+server = "couch-pc.tail1234.ts.net"   # port 3240 unless given
+busid = "1-1"
+```
+
+## Direct or relayed
+
+The path decides whether a game is playable:
+
+| Shown as | Meaning |
+|---|---|
+| direct via 203.0.113.7:41641 | straight to the other machine, lowest latency |
+| relayed by the peer relay ... | through another machine of your tailnet |
+| relayed through DERP region fra | through a Tailscale server in that region; every input makes the detour |
+| path unknown | no traffic yet, or the state could not be read |
+
+[Tailscale's documentation](https://tailscale.com/docs/reference/connection-types)
+describes the types. Connections often start relayed and become direct after a
+few seconds, so run the command twice before worrying. `tailscale ping couch-pc`
+shows the path and its delay. If it stays relayed, a NAT or firewall is in the
+way; allow outgoing UDP and, on the router, UDP port 41641 or UPnP. See
+[device connectivity](https://tailscale.com/docs/reference/device-connectivity).
+
+AnyPlug uses TCP. On a path that loses packets every loss delays the input
+behind it; [ADR 0006](adr/0006-datagram-transport.md) discusses the alternative.
