@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! serve()
-//!   ├─ accept loop, one task per connection
+//!   ├─ accept loop, one thread per connection
 //!   │    ├─ optional encrypted tunnel (OP_REQ_SECURE)
 //!   │    ├─ OP_REQ_DEVLIST -> OP_REP_DEVLIST, close
 //!   │    └─ OP_REQ_IMPORT  -> OP_REP_IMPORT, then the URB phase (session.rs)
@@ -13,8 +13,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures::future::{BoxFuture, FutureExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::{spawn_blocking, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, info_span, warn, Instrument};
@@ -199,8 +201,13 @@ impl Server {
         loop {
             tokio::select! {
                 accepted = listener.accept(), if clients.len() < MAX_CONNECTIONS => match accepted {
-                    Ok((stream, peer)) => {
-                        clients.spawn(self.connection(stream, peer));
+                    Ok((stream, peer)) => match self.start_connection(stream, peer) {
+                        Ok(done) => {
+                            clients.spawn(async {
+                                let _ = done.await;
+                            });
+                        },
+                        Err(e) => warn!(%peer, "cannot serve client: {e}"),
                     },
                     Err(e) => {
                         // Out of file descriptors or an aborted connection;
@@ -214,11 +221,35 @@ impl Server {
         }
     }
 
-    fn connection(
+    /// Serve a client on a thread of its own. The receiver resolves when the
+    /// connection has ended.
+    ///
+    /// The shared runtime would pass a connection back and forth between its
+    /// threads, which adds a wakeup to many URBs. A thread that belongs to one
+    /// connection sleeps in the kernel until exactly its socket is readable.
+    fn start_connection(
         &self,
         stream: TcpStream,
         peer: SocketAddr,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    ) -> std::io::Result<oneshot::Receiver<()>> {
+        let stream = stream.into_std()?;
+        let connection = self.connection(peer);
+        let (finished, done) = oneshot::channel::<()>();
+        std::thread::Builder::new().name("usbip-client".into()).spawn(move || {
+            let _finished = finished;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(connection(stream)),
+                Err(e) => warn!(%peer, "cannot serve client: {e}"),
+            }
+        })?;
+        Ok(done)
+    }
+
+    fn connection(
+        &self,
+        peer: SocketAddr,
+    ) -> impl FnOnce(std::net::TcpStream) -> BoxFuture<'static, ()> + Send + 'static {
         let connection = Connection {
             usb: self.usb.clone(),
             exports: self.exports.clone(),
@@ -226,15 +257,23 @@ impl Server {
             shutdown: self.shutdown.clone(),
         };
         let span = info_span!("client", %peer, correlation_id = %Uuid::now_v7());
-        async move {
-            debug!("connected");
-            metrics::CLIENTS_CONNECTED.inc();
-            if let Err(e) = connection.handle(stream, peer).await {
-                warn!("connection failed: {e}");
+        move |stream| {
+            async move {
+                debug!("connected");
+                metrics::CLIENTS_CONNECTED.inc();
+                // Registers the socket with the runtime of this thread.
+                let result = match TcpStream::from_std(stream) {
+                    Ok(stream) => connection.handle(stream, peer).await,
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = result {
+                    warn!("connection failed: {e}");
+                }
+                metrics::CLIENTS_CONNECTED.dec();
             }
-            metrics::CLIENTS_CONNECTED.dec();
+            .instrument(span)
+            .boxed()
         }
-        .instrument(span)
     }
 
     /// Apply hotplug events. Never returns, so it can be raced against the
