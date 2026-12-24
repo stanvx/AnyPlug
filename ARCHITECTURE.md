@@ -136,9 +136,9 @@ CLIENT APP                    SERVER APP                  PHYSICAL USB
 └───────────────────────────────────────┘
 ```
 
-Windows Server uses libusb with WinUSB backend (`libusbK` driver). The device must be "freed" from Windows first (no driver attached) so libusb can claim it. This is done via `usbipd-win`'s `bind` command pattern — we detach the Windows driver and attach WinUSB.
+Windows Server uses libusb, which can only open devices that use the WinUSB (or `libusbK`, `libusb0`) driver. AnyPlug does not replace drivers; it shows which devices qualify, and the user installs WinUSB where needed, see `docs/SETUP.md`.
 
-Windows Client uses `usbip-win2` (vadimgrn) as the VHCI kernel driver, which creates a virtual USB host controller that Windows sees as real hardware. The client app communicates with this driver via IOCTLs.
+Windows Client uses the `usbip-win2` kernel driver (vadimgrn), installed separately. It connects to the server by itself, so AnyPlug only sends it requests (IOCTLs) with the server's address. For an encrypted session it is sent to a relay on a loopback port instead (`client/usbip-client/src/loopback_relay.rs`). The driver's own reconnecting is cancelled in favour of AnyPlug's.
 
 ### Android
 

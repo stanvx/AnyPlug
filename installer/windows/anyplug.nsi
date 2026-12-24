@@ -5,7 +5,7 @@
 ; ----------------------------------------------------------------------------
 
 !define PRODUCT_NAME "AnyPlug"
-!define PRODUCT_VERSION "0.1.0"
+!define PRODUCT_VERSION "0.5.0"
 !define PRODUCT_PUBLISHER "AnyPlug Contributors"
 !define PRODUCT_WEB_SITE "https://github.com/stanvx/AnyPlug"
 
@@ -34,7 +34,7 @@ RequestExecutionLevel admin
 ; ----------------------------------------
 ; Version info
 ; ----------------------------------------
-VIProductVersion "0.1.0.0"
+VIProductVersion "${PRODUCT_VERSION}.0"
 VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
 VIAddVersionKey "FileVersion" "${PRODUCT_VERSION}"
 VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
