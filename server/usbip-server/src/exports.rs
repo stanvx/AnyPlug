@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio_util::sync::CancellationToken;
+use usbip_core::keyring::PublicKey;
 use usbip_core::protocol::UsbIpDeviceEntry;
 
 use crate::metrics;
@@ -14,6 +15,8 @@ use crate::metrics;
 pub struct Export {
     pub peer: SocketAddr,
     pub entry: UsbIpDeviceEntry,
+    /// The paired client that uses it; none if clients need not be paired.
+    pub client: Option<PublicKey>,
     /// Cancelling this ends the session.
     cancel: CancellationToken,
 }
@@ -40,12 +43,23 @@ impl ExportRegistry {
         entry: UsbIpDeviceEntry,
         cancel: CancellationToken,
     ) -> Option<ExportGuard> {
+        self.reserve_for(peer, None, entry, cancel)
+    }
+
+    /// Like [`Self::reserve`], for a paired client.
+    pub fn reserve_for(
+        self: &Arc<Self>,
+        peer: SocketAddr,
+        client: Option<PublicKey>,
+        entry: UsbIpDeviceEntry,
+        cancel: CancellationToken,
+    ) -> Option<ExportGuard> {
         let busid = entry.busid_str().to_string();
         let mut exports = self.lock();
         if exports.contains_key(&busid) {
             return None;
         }
-        exports.insert(busid.clone(), Export { peer, entry, cancel });
+        exports.insert(busid.clone(), Export { peer, entry, client, cancel });
         metrics::DEVICES_EXPORTED.set(exports.len() as i64);
         Some(ExportGuard { registry: self.clone(), busid })
     }
@@ -69,6 +83,19 @@ impl ExportRegistry {
         let export = self.get(busid)?;
         export.cancel.cancel();
         Some(export)
+    }
+
+    /// End the sessions of paired clients that `is_paired` no longer accepts,
+    /// and return them.
+    pub fn end_unpaired(&self, is_paired: impl Fn(&PublicKey) -> bool) -> Vec<Export> {
+        let revoked: Vec<_> = self
+            .lock()
+            .values()
+            .filter(|e| !e.cancel.is_cancelled() && e.client.is_some_and(|key| !is_paired(&key)))
+            .cloned()
+            .collect();
+        revoked.iter().for_each(|export| export.cancel.cancel());
+        revoked
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Export>> {

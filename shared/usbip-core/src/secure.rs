@@ -1,220 +1,456 @@
-//! Encrypted tunnel for USB/IP connections (AnyPlug extension).
+//! Authenticated sessions between paired computers, and pairing itself
+//! (AnyPlug extension).
 //!
-//! The client opens the tunnel as the first thing on a new connection, before
-//! any `OP_*` request, so device lists, busids and all URB traffic are covered:
+//! Both are [Noise](https://noiseprotocol.org) handshakes, carried out by the
+//! `snow` crate. PROTOCOL.md section 5 has the exact format.
 //!
-//! ```text
-//! client -> server   op_common(OP_REQ_SECURE)          X25519 public key (32)
-//! server -> client   op_common(OP_REP_SECURE, status)  X25519 public key (32, status 0 only)
-//! both directions    records: [u32 length][ciphertext][16-byte tag]
-//! ```
+//! - A **session** is `Noise_XX_25519_AESGCM_SHA256`. Each side proves that it
+//!   has the private half of its permanent key, and each checks that it knows
+//!   the public half of the other one. The client does so first, so it does not
+//!   tell an unknown server who it is.
+//! - **Pairing** is `Noise_XXpsk3_25519_AESGCM_SHA256`, whose pre-shared key
+//!   comes from the pairing code. If it succeeds, both know that the permanent
+//!   key they received belongs to the computer that has the code.
 //!
-//! ## Keys and nonces
+//! After a session handshake everything is encrypted in records:
+//! `[u16 length][ciphertext][16-byte tag]`. Each direction has its own
+//! AES-256-GCM key, and the nonce is the number of the record, which is never
+//! sent. A replayed, reordered, dropped or reflected record therefore fails.
 //!
-//! Each direction has its own AES-256-GCM key, derived with HKDF-SHA256 from
-//! the ephemeral X25519 secret and both public keys. The nonce is a 64-bit
-//! record counter that is never transmitted. One key is therefore only ever
-//! used by one sender with a strictly increasing nonce, and a replayed,
-//! reordered, dropped or reflected record fails authentication. The record
-//! length is authenticated as associated data.
-//!
-//! ## What this does not protect against
-//!
-//! **The key exchange is not authenticated.** Neither side proves who it is,
-//! so an attacker who can intercept and modify traffic can run one exchange
-//! with each side and read everything. The tunnel protects against passive
-//! eavesdropping only until device pairing is added.
+//! A client may ask for [`Mode::Plain`], in which only the operation phase is
+//! protected and the URBs are not. See there for what that means.
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, X25519};
-use ring::hkdf::{Salt, HKDF_SHA256};
-use ring::rand::SystemRandom;
+use snow::{Builder, HandshakeState, StatelessTransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::error::{ErrorKind, UsbIpError, UsbIpResult};
-use crate::protocol::{OpCommon, OP_REP_SECURE, OP_REQ_SECURE, STATUS_SUCCESS};
+use crate::error::{ErrorCategory, ErrorKind, UsbIpError, UsbIpResult};
+use crate::keyring::{clean_name, Identity, Keyring, PairingRefusal, Peer, PublicKey, KEY_SIZE};
+use crate::pairing_code::{PairingCode, PSK_SIZE};
+use crate::protocol::{
+    OpCommon, OP_REP_PAIR, OP_REP_SESSION, OP_REQ_PAIR, OP_REQ_SESSION, STATUS_ST_ERROR,
+    STATUS_ST_NA, STATUS_SUCCESS,
+};
 
-/// Size of an X25519 public key.
-pub const PUBLIC_KEY_SIZE: usize = 32;
-
-/// Largest plaintext carried by one record.
-pub const MAX_RECORD_PLAINTEXT: usize = 64 * 1024;
+const SESSION_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
+const PAIRING_PATTERN: &str = "Noise_XXpsk3_25519_AESGCM_SHA256";
+/// Position of the pre-shared key in [`PAIRING_PATTERN`].
+const PSK_POSITION: usize = 3;
+/// Followed by the request header, this is the prologue of both handshakes.
+const PROLOGUE: &[u8] = b"AnyPlug USB/IP 1";
 
 const TAG_SIZE: usize = 16;
-const LENGTH_SIZE: usize = 4;
-const HKDF_SALT: &[u8] = b"anyplug usbip tunnel v2";
-const LABEL_CLIENT_TO_SERVER: &[u8] = b"client to server";
-const LABEL_SERVER_TO_CLIENT: &[u8] = b"server to client";
+const LENGTH_SIZE: usize = 2;
+/// Largest plaintext carried by one record.
+pub const MAX_RECORD_PLAINTEXT: usize = u16::MAX as usize - TAG_SIZE;
+/// Handshake messages are smaller, even with a long name in them.
+const MAX_HANDSHAKE_MESSAGE: usize = 1024;
 
 fn encryption_error(message: &str) -> UsbIpError {
     UsbIpError::from(ErrorKind::Encryption(message.into()))
 }
 
-// ─── Handshake ───────────────────────────────────────────────────
+fn noise_error(_: snow::Error) -> UsbIpError {
+    encryption_error("handshake failed")
+}
+
+// ─── Handshakes ──────────────────────────────────────────────────
+
+/// What is encrypted in a session. Chosen by the client as part of the
+/// handshake, so nobody on the way can change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Encrypted,
+    /// Only the device list and the import request. The URBs follow in the
+    /// clear, which lets the kernel use the socket directly.
+    ///
+    /// Both computers still know that they opened the connection with each
+    /// other. But whoever can see the packets can read what is typed, and
+    /// whoever can change them can take over the connection. For networks that
+    /// protect the traffic themselves, such as Tailscale.
+    Plain,
+}
+
+/// The server's decision about a client that has proven who it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    NotPaired,
+    PlainNotAllowed,
+}
 
 /// Keys for the two directions, seen from one end of the tunnel.
 pub struct TunnelKeys {
-    send: DirectionKey,
-    receive: DirectionKey,
+    send: SealKey,
+    receive: OpenKey,
 }
 
 impl TunnelKeys {
+    fn new(handshake: HandshakeState) -> UsbIpResult<Self> {
+        let state = handshake.into_stateless_transport_mode().map_err(noise_error)?;
+        let state = Arc::new(state);
+        Ok(Self {
+            send: SealKey { state: state.clone(), counter: 0 },
+            receive: OpenKey { state, counter: 0 },
+        })
+    }
+
     /// Wrap the two halves of the connection.
     pub fn wrap<R, W>(self, reader: R, writer: W) -> (SecureReader<R>, SecureWriter<W>) {
         (SecureReader::new(reader, self.receive), SecureWriter::new(writer, self.send))
     }
 }
 
-/// Run the client side of the handshake on a fresh connection.
-pub async fn client_handshake<S>(stream: &mut S) -> UsbIpResult<TunnelKeys>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (private, public) = generate_key()?;
-    let mut hello = Vec::with_capacity(OpCommon::SIZE + PUBLIC_KEY_SIZE);
-    hello.extend_from_slice(OpCommon::new(OP_REQ_SECURE).as_bytes());
-    hello.extend_from_slice(&public);
-    stream.write_all(&hello).await?;
-    stream.flush().await?;
-
-    let mut header = [0u8; OpCommon::SIZE];
-    stream.read_exact(&mut header).await.map_err(|_| {
-        encryption_error("server closed the connection; it may not support encryption")
-    })?;
-    let header = OpCommon::read_from_bytes(&header).expect("buffer has the exact size");
-    if header.code.get() != OP_REP_SECURE || header.status.get() != STATUS_SUCCESS {
-        return Err(encryption_error("server refused to open an encrypted tunnel"));
-    }
-    let mut server_public = [0u8; PUBLIC_KEY_SIZE];
-    stream.read_exact(&mut server_public).await?;
-
-    let [client_to_server, server_to_client] =
-        derive_keys(private, &server_public, &public, &server_public)?;
-    Ok(TunnelKeys { send: client_to_server, receive: server_to_client })
+pub(crate) fn generate_keypair() -> UsbIpResult<([u8; KEY_SIZE], PublicKey)> {
+    let pattern = SESSION_PATTERN.parse().map_err(noise_error)?;
+    let pair = Builder::new(pattern).generate_keypair().map_err(noise_error)?;
+    let private = pair.private.try_into().map_err(|_| encryption_error("bad key size"))?;
+    Ok((private, PublicKey::try_from(pair.public.as_slice())?))
 }
 
-/// Run the server side of the handshake, after the `OP_REQ_SECURE` header has
-/// been read from `stream`.
-pub async fn server_handshake<S>(stream: &mut S) -> UsbIpResult<TunnelKeys>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut client_public = [0u8; PUBLIC_KEY_SIZE];
-    stream.read_exact(&mut client_public).await?;
-
-    let (private, public) = generate_key()?;
-    let [client_to_server, server_to_client] =
-        derive_keys(private, &client_public, &client_public, &public)?;
-
-    let mut hello = Vec::with_capacity(OpCommon::SIZE + PUBLIC_KEY_SIZE);
-    hello.extend_from_slice(OpCommon::new(OP_REP_SECURE).as_bytes());
-    hello.extend_from_slice(&public);
-    stream.write_all(&hello).await?;
-    stream.flush().await?;
-
-    Ok(TunnelKeys { send: server_to_client, receive: client_to_server })
+fn builder<'a>(
+    pattern: &str,
+    prologue: &'a [u8],
+    identity: &'a Identity,
+) -> UsbIpResult<Builder<'a>> {
+    Builder::new(pattern.parse().map_err(noise_error)?)
+        .prologue(prologue)
+        .and_then(|b| b.local_private_key(identity.private()))
+        .map_err(noise_error)
 }
 
-fn generate_key() -> UsbIpResult<(EphemeralPrivateKey, [u8; PUBLIC_KEY_SIZE])> {
-    let private = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new())
-        .map_err(|_| encryption_error("key generation failed"))?;
-    let public = private
-        .compute_public_key()
-        .ok()
-        .and_then(|key| key.as_ref().try_into().ok())
-        .ok_or_else(|| encryption_error("key generation failed"))?;
-    Ok((private, public))
+fn prologue(request: u16) -> Vec<u8> {
+    [PROLOGUE, OpCommon::new(request).as_bytes()].concat()
 }
 
-/// Derive `[client_to_server, server_to_client]`.
+fn remote_key(handshake: &HandshakeState) -> UsbIpResult<PublicKey> {
+    let key = handshake.get_remote_static().ok_or_else(|| encryption_error("no key received"))?;
+    PublicKey::try_from(key)
+}
+
+/// Open a session with a server, to which the connection has just been made.
 ///
-/// `agree_ephemeral` rejects the all-zero shared secret that low-order public
-/// keys would produce.
-fn derive_keys(
-    private: EphemeralPrivateKey,
-    peer_public: &[u8; PUBLIC_KEY_SIZE],
-    client_public: &[u8; PUBLIC_KEY_SIZE],
-    server_public: &[u8; PUBLIC_KEY_SIZE],
-) -> UsbIpResult<[DirectionKey; 2]> {
-    let peer = UnparsedPublicKey::new(&X25519, peer_public);
-    agree_ephemeral(private, &peer, |secret| {
-        let prk = Salt::new(HKDF_SHA256, HKDF_SALT).extract(secret);
-        let expand = |label: &[u8]| -> Result<DirectionKey, ring::error::Unspecified> {
-            let info = [label, client_public.as_slice(), server_public.as_slice()];
-            let key = UnboundKey::from(prk.expand(&info, &AES_256_GCM)?);
-            Ok(DirectionKey { key: LessSafeKey::new(key), counter: 0 })
-        };
-        Ok::<_, ring::error::Unspecified>([
-            expand(LABEL_CLIENT_TO_SERVER)?,
-            expand(LABEL_SERVER_TO_CLIENT)?,
-        ])
-    })
-    .and_then(|keys| keys)
-    .map_err(|_| encryption_error("key agreement failed"))
+/// `check` gets the server's key and decides whether it is the right one.
+/// Nothing that identifies this client has been sent by then.
+///
+/// An error of kind [`ErrorKind::NotSupported`] means that the server does not
+/// know this request.
+pub async fn client_session<S>(
+    stream: &mut S,
+    identity: &Identity,
+    mode: Mode,
+    check: impl FnOnce(&PublicKey) -> UsbIpResult<()>,
+) -> UsbIpResult<TunnelKeys>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let prologue = prologue(OP_REQ_SESSION);
+    let mut noise =
+        builder(SESSION_PATTERN, &prologue, identity)?.build_initiator().map_err(noise_error)?;
+    start_client(stream, &mut noise, OP_REQ_SESSION, OP_REP_SESSION).await?;
+    check(&remote_key(&noise)?)?;
+    let mode = [match mode {
+        Mode::Encrypted => 0,
+        Mode::Plain => 1,
+    }];
+    write_frame(stream, &[], &handshake_message(&mut noise, &mode)?).await?;
+
+    let mut keys = TunnelKeys::new(noise)?;
+    let verdict = keys.receive.open(&read_frame(stream).await?)?;
+    match verdict.first() {
+        Some(0) => Ok(keys),
+        Some(2) => Err(ErrorKind::NotSupported(
+            "the server does not allow unencrypted sessions (usbip-server --allow-plaintext)"
+                .into(),
+        )
+        .into()),
+        _ => Err(ErrorKind::NotPaired("the server does not know this computer".into()).into()),
+    }
+}
+
+/// Serve a session, after the [`OP_REQ_SESSION`] header has been read.
+///
+/// `decide` is asked about the client's key. Unless it accepts, the client is
+/// told and an error returned.
+pub async fn server_session<S>(
+    stream: &mut S,
+    identity: &Identity,
+    decide: impl FnOnce(&PublicKey, Mode) -> UsbIpResult<Verdict>,
+) -> UsbIpResult<(TunnelKeys, PublicKey, Mode)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let prologue = prologue(OP_REQ_SESSION);
+    let mut noise =
+        builder(SESSION_PATTERN, &prologue, identity)?.build_responder().map_err(noise_error)?;
+    start_server(stream, &mut noise, OP_REP_SESSION).await?;
+    let mut payload = [0u8; MAX_HANDSHAKE_MESSAGE];
+    let message = read_frame(stream).await?;
+    let length = noise.read_message(&message, &mut payload).map_err(noise_error)?;
+    let mode = match payload[..length].first() {
+        Some(0) => Mode::Encrypted,
+        Some(1) => Mode::Plain,
+        _ => return Err(encryption_error("client asked for an unknown kind of session")),
+    };
+    let key = remote_key(&noise)?;
+    let verdict = decide(&key, mode)?;
+
+    let mut keys = TunnelKeys::new(noise)?;
+    let mut record = Vec::new();
+    let code = match verdict {
+        Verdict::Accepted => 0,
+        Verdict::NotPaired => 1,
+        Verdict::PlainNotAllowed => 2,
+    };
+    keys.send.seal(&[code], &mut record)?;
+    stream.write_all(&record).await?;
+    stream.flush().await?;
+    let refusal = match verdict {
+        Verdict::Accepted => return Ok((keys, key, mode)),
+        Verdict::NotPaired => "it is not paired",
+        Verdict::PlainNotAllowed => "it asked for an unencrypted session",
+    };
+    Err(ErrorKind::NotPaired(format!("refused client {}: {refusal}", key.fingerprint())).into())
+}
+
+/// Pair with a server. Returns its key and name, which the caller has to
+/// remember.
+pub async fn client_pair<S>(
+    stream: &mut S,
+    identity: &Identity,
+    code: &PairingCode,
+    own_name: &str,
+) -> UsbIpResult<(PublicKey, String)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let psk = code.derive_psk();
+    let prologue = prologue(OP_REQ_PAIR);
+    let mut noise = builder(PAIRING_PATTERN, &prologue, identity)?
+        .psk(PSK_POSITION as u8, &psk)
+        .and_then(Builder::build_initiator)
+        .map_err(noise_error)?;
+    start_client(stream, &mut noise, OP_REQ_PAIR, OP_REP_PAIR).await?;
+    let name = clean_name(own_name);
+    write_frame(stream, &[], &handshake_message(&mut noise, name.as_bytes())?).await?;
+
+    // Not authenticated, but then it can only make the attempt fail.
+    if read_reply(stream, OP_REP_PAIR).await? != STATUS_SUCCESS {
+        return Err(ErrorKind::NotPaired(
+            "the pairing code is wrong, or the server is not the one that showed it".into(),
+        )
+        .into());
+    }
+    // This is what proves that the server knows the code.
+    let key = remote_key(&noise)?;
+    let name = TunnelKeys::new(noise)?.receive.open(&read_frame(stream).await?)?;
+    Ok((key, clean_name(&String::from_utf8_lossy(&name))))
+}
+
+/// Serve a pairing attempt, after the [`OP_REQ_PAIR`] header has been read.
+pub async fn server_pair<S>(
+    stream: &mut S,
+    keyring: &Keyring,
+    own_name: &str,
+) -> UsbIpResult<Result<Peer, PairingRefusal>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let refuse = |status| OpCommon::with_status(OP_REP_PAIR, status);
+    if !keyring.is_pairing_open()? {
+        stream.write_all(refuse(STATUS_ST_NA).as_bytes()).await?;
+        return Ok(Err(PairingRefusal::NotOpen));
+    }
+    let prologue = prologue(OP_REQ_PAIR);
+    let mut noise = builder(PAIRING_PATTERN, &prologue, keyring.identity())?
+        .build_responder()
+        .map_err(noise_error)?;
+    start_server(stream, &mut noise, OP_REP_PAIR).await?;
+    let message = read_frame(stream).await?;
+
+    let checked = keyring.check_pairing(|psk: &[u8; PSK_SIZE]| {
+        let mut name = [0u8; MAX_HANDSHAKE_MESSAGE];
+        noise.set_psk(PSK_POSITION, psk).map_err(noise_error)?;
+        let length = noise.read_message(&message, &mut name).map_err(noise_error)?;
+        Ok((remote_key(&noise)?, String::from_utf8_lossy(&name[..length]).into_owned()))
+    })?;
+    let mut reply = Vec::new();
+    match &checked {
+        Ok(_) => {
+            reply.extend_from_slice(OpCommon::new(OP_REP_PAIR).as_bytes());
+            TunnelKeys::new(noise)?.send.seal(clean_name(own_name).as_bytes(), &mut reply)?;
+        },
+        Err(_) => reply.extend_from_slice(refuse(STATUS_ST_ERROR).as_bytes()),
+    }
+    stream.write_all(&reply).await?;
+    stream.flush().await?;
+    Ok(checked)
+}
+
+/// Send the first message and read the second one.
+async fn start_client<S>(
+    stream: &mut S,
+    noise: &mut HandshakeState,
+    request: u16,
+    reply: u16,
+) -> UsbIpResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let message = handshake_message(noise, &[])?;
+    write_frame(stream, OpCommon::new(request).as_bytes(), &message).await?;
+    match read_reply(stream, reply).await? {
+        STATUS_SUCCESS => {},
+        STATUS_ST_NA if request == OP_REQ_PAIR => return Err(ErrorKind::NotPaired(
+            "the server is not waiting for a pairing; get a new code with \"usbip-server pair\""
+                .into(),
+        )
+        .into()),
+        _ => {
+            let message = "the server does not offer paired sessions";
+            return Err(ErrorKind::NotSupported(message.into()).into());
+        },
+    }
+    let message = read_frame(stream).await?;
+    noise.read_message(&message, &mut [0u8; MAX_HANDSHAKE_MESSAGE]).map_err(noise_error)?;
+    Ok(())
+}
+
+/// Read the first message and answer it with the second one.
+async fn start_server<S>(stream: &mut S, noise: &mut HandshakeState, reply: u16) -> UsbIpResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let message = read_frame(stream).await?;
+    noise.read_message(&message, &mut [0u8; MAX_HANDSHAKE_MESSAGE]).map_err(noise_error)?;
+    let message = handshake_message(noise, &[])?;
+    write_frame(stream, OpCommon::new(reply).as_bytes(), &message).await
+}
+
+fn handshake_message(noise: &mut HandshakeState, payload: &[u8]) -> UsbIpResult<Vec<u8>> {
+    let mut message = vec![0u8; MAX_HANDSHAKE_MESSAGE];
+    let length = noise.write_message(payload, &mut message).map_err(noise_error)?;
+    message.truncate(length);
+    Ok(message)
+}
+
+async fn write_frame<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    header: &[u8],
+    message: &[u8],
+) -> UsbIpResult<()> {
+    let length = (message.len() as u16).to_be_bytes();
+    stream.write_all(&[header, length.as_slice(), message].concat()).await?;
+    Ok(stream.flush().await?)
+}
+
+async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> UsbIpResult<Vec<u8>> {
+    let mut length = [0u8; LENGTH_SIZE];
+    stream.read_exact(&mut length).await?;
+    let length = usize::from(u16::from_be_bytes(length));
+    if length > MAX_HANDSHAKE_MESSAGE {
+        return Err(encryption_error("handshake message too long"));
+    }
+    let mut message = vec![0u8; length];
+    stream.read_exact(&mut message).await?;
+    Ok(message)
+}
+
+/// Read a reply header and return its status.
+async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S, expected: u16) -> UsbIpResult<u32> {
+    let unsupported = || {
+        // The kernel's usbipd hangs up on requests it does not know.
+        let message = "the server does not know this request; it is not AnyPlug, or too old";
+        ErrorKind::NotSupported(message.into())
+    };
+    let mut header = [0u8; OpCommon::SIZE];
+    let read = stream.read_exact(&mut header).await;
+    // Or the server is just being restarted.
+    read.map_err(|_| UsbIpError::new(unsupported(), ErrorCategory::Transient))?;
+    let header = OpCommon::read_from_bytes(&header).expect("buffer has the exact size");
+    if header.code.get() != expected {
+        return Err(unsupported().into());
+    }
+    Ok(header.status.get())
 }
 
 // ─── Record protection ───────────────────────────────────────────
 
-/// Key and record counter for one direction of one connection.
-struct DirectionKey {
-    key: LessSafeKey,
+/// Encrypts one direction of one connection.
+///
+/// `state` serves both directions, and takes the nonce from us. Only one
+/// `SealKey` exists for it, and its counter only goes up.
+struct SealKey {
+    state: Arc<StatelessTransportState>,
     counter: u64,
 }
 
-impl DirectionKey {
-    fn next_nonce(&mut self) -> UsbIpResult<Nonce> {
-        let mut nonce = [0u8; NONCE_LEN];
-        nonce[NONCE_LEN - 8..].copy_from_slice(&self.counter.to_be_bytes());
-        self.counter =
-            self.counter.checked_add(1).ok_or_else(|| encryption_error("nonces exhausted"))?;
-        Ok(Nonce::assume_unique_for_key(nonce))
-    }
-
+impl SealKey {
     /// Append one sealed record to `out`.
     fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> UsbIpResult<()> {
         debug_assert!(!plaintext.is_empty() && plaintext.len() <= MAX_RECORD_PLAINTEXT);
-        let length = ((plaintext.len() + TAG_SIZE) as u32).to_be_bytes();
-        out.extend_from_slice(&length);
+        let length = plaintext.len() + TAG_SIZE;
+        out.extend_from_slice(&(length as u16).to_be_bytes());
         let body = out.len();
-        out.extend_from_slice(plaintext);
-        let nonce = self.next_nonce()?;
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce, Aad::from(length), &mut out[body..])
-            .map_err(|_| encryption_error("encryption failed"))?;
-        out.extend_from_slice(tag.as_ref());
+        out.resize(body + length, 0);
+        let nonce = next(&mut self.counter)?;
+        self.state.write_message(nonce, plaintext, &mut out[body..]).map_err(noise_error)?;
         Ok(())
     }
+}
 
-    /// Decrypt a record body in place and return the plaintext length.
-    fn open(&mut self, length: [u8; LENGTH_SIZE], body: &mut [u8]) -> UsbIpResult<usize> {
-        let nonce = self.next_nonce()?;
-        self.key
-            .open_in_place(nonce, Aad::from(length), body)
-            .map(|plaintext| plaintext.len())
+/// Decrypts the other direction.
+struct OpenKey {
+    state: Arc<StatelessTransportState>,
+    counter: u64,
+}
+
+impl OpenKey {
+    /// Decrypt a record body into `out`, which is at least as long, and return
+    /// the length of the plaintext.
+    fn open_into(&mut self, body: &[u8], out: &mut [u8]) -> UsbIpResult<usize> {
+        let nonce = next(&mut self.counter)?;
+        self.state
+            .read_message(nonce, body, out)
             .map_err(|_| encryption_error("record failed authentication"))
     }
+
+    fn open(&mut self, body: &[u8]) -> UsbIpResult<Vec<u8>> {
+        let mut plaintext = vec![0u8; body.len()];
+        let length = self.open_into(body, &mut plaintext)?;
+        plaintext.truncate(length);
+        Ok(plaintext)
+    }
+}
+
+fn next(counter: &mut u64) -> UsbIpResult<u64> {
+    let nonce = *counter;
+    // Noise reserves the largest one, which `snow` refuses to use.
+    *counter = nonce.checked_add(1).ok_or_else(|| encryption_error("nonces exhausted"))?;
+    Ok(nonce)
 }
 
 /// Decrypting reader. Presents the tunnel as a plain byte stream.
 pub struct SecureReader<R> {
     inner: R,
-    key: DirectionKey,
+    key: OpenKey,
     length: [u8; LENGTH_SIZE],
     length_filled: usize,
-    /// Record body; ciphertext while filling, plaintext in `ready` afterwards.
+    /// Encrypted record body.
     body: Vec<u8>,
     body_filled: usize,
+    /// Plaintext of the last record, of which `ready` has not been read yet.
+    plain: Vec<u8>,
     ready: std::ops::Range<usize>,
 }
 
 impl<R> SecureReader<R> {
-    fn new(inner: R, key: DirectionKey) -> Self {
+    fn new(inner: R, key: OpenKey) -> Self {
         Self {
             inner,
             key,
@@ -222,7 +458,17 @@ impl<R> SecureReader<R> {
             length_filled: 0,
             body: Vec::new(),
             body_filled: 0,
+            plain: Vec::new(),
             ready: 0..0,
+        }
+    }
+
+    /// Stop decrypting. Fails unless everything received so far has been read.
+    pub fn into_inner(self) -> UsbIpResult<R> {
+        if self.ready.is_empty() && self.length_filled == 0 {
+            Ok(self.inner)
+        } else {
+            Err(encryption_error("unexpected data at the end of the encrypted part"))
         }
     }
 }
@@ -237,7 +483,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for SecureReader<R> {
         loop {
             if !this.ready.is_empty() {
                 let n = this.ready.len().min(out.remaining());
-                out.put_slice(&this.body[this.ready.start..this.ready.start + n]);
+                out.put_slice(&this.plain[this.ready.start..this.ready.start + n]);
                 this.ready.start += n;
                 return Poll::Ready(Ok(()));
             }
@@ -258,8 +504,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for SecureReader<R> {
                 if this.length_filled < LENGTH_SIZE {
                     continue;
                 }
-                let len = u32::from_be_bytes(this.length) as usize;
-                if len <= TAG_SIZE || len > MAX_RECORD_PLAINTEXT + TAG_SIZE {
+                let len = usize::from(u16::from_be_bytes(this.length));
+                if len <= TAG_SIZE {
                     return Poll::Ready(Err(invalid_data("invalid encrypted record length")));
                 }
                 this.body.resize(len, 0);
@@ -274,9 +520,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for SecureReader<R> {
             }
             this.body_filled += n;
             if this.body_filled == this.body.len() {
+                if this.plain.len() < this.body.len() {
+                    this.plain.resize(this.body.len(), 0);
+                }
                 let len = this
                     .key
-                    .open(this.length, &mut this.body)
+                    .open_into(&this.body, &mut this.plain)
                     .map_err(|_| invalid_data("encrypted record failed authentication"))?;
                 this.ready = 0..len;
                 this.length_filled = 0;
@@ -292,13 +541,22 @@ fn invalid_data(message: &'static str) -> io::Error {
 /// Encrypting writer.
 pub struct SecureWriter<W> {
     inner: W,
-    key: DirectionKey,
+    key: SealKey,
     buf: Vec<u8>,
 }
 
 impl<W> SecureWriter<W> {
-    fn new(inner: W, key: DirectionKey) -> Self {
+    fn new(inner: W, key: SealKey) -> Self {
         Self { inner, key, buf: Vec::new() }
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    /// Stop encrypting.
+    pub fn into_inner(self) -> W {
+        self.inner
     }
 }
 
@@ -339,6 +597,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for WireReader<R> {
     }
 }
 
+impl<R> WireReader<R> {
+    /// End encryption after the operation phase, see [`Mode::Plain`].
+    pub fn into_plain(self) -> UsbIpResult<Self> {
+        match self {
+            Self::Plain(inner) => Ok(Self::Plain(inner)),
+            Self::Secure(reader) => reader.into_inner().map(Self::Plain),
+        }
+    }
+}
+
 /// Write half of a connection that may or may not be encrypted.
 pub enum WireWriter<W> {
     Plain(W),
@@ -346,6 +614,14 @@ pub enum WireWriter<W> {
 }
 
 impl<W> WireWriter<W> {
+    /// End encryption after the operation phase, see [`Mode::Plain`].
+    pub fn into_plain(self) -> Self {
+        match self {
+            Self::Plain(inner) => Self::Plain(inner),
+            Self::Secure(writer) => Self::Plain(writer.into_inner()),
+        }
+    }
+
     pub fn is_encrypted(&self) -> bool {
         matches!(self, Self::Secure(_))
     }
@@ -383,7 +659,7 @@ impl<W: AsyncWrite + Unpin> WireWriter<W> {
 /// Turns outgoing messages into the bytes that go on the wire.
 ///
 /// Everything it returns has to be sent, in the order it was produced.
-pub struct WireEncoder(Option<DirectionKey>);
+pub struct WireEncoder(Option<SealKey>);
 
 impl WireEncoder {
     /// Append the wire form of `data` to `out`.
@@ -401,118 +677,5 @@ impl WireEncoder {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{duplex, split};
-
-    async fn tunnel() -> (TunnelKeys, TunnelKeys) {
-        let (mut c, mut s) = duplex(4096);
-        let server = async {
-            let mut header = [0u8; OpCommon::SIZE];
-            s.read_exact(&mut header).await.unwrap();
-            assert_eq!(header, [0x01, 0x11, 0x8F, 0x01, 0, 0, 0, 0]);
-            server_handshake(&mut s).await.unwrap()
-        };
-        let (client, server) = tokio::join!(client_handshake(&mut c), server);
-        (client.unwrap(), server)
-    }
-
-    #[tokio::test]
-    async fn round_trip_both_directions_across_record_sizes() {
-        let (client, server) = tunnel().await;
-        let (a, b) = duplex(1000);
-        let (ar, aw) = split(a);
-        let (br, bw) = split(b);
-        let (mut client_r, mut client_w) = client.wrap(ar, aw);
-        let (mut server_r, mut server_w) = server.wrap(br, bw);
-
-        // Longer than one record, and longer than the pipe, so both the
-        // record split and partial reads are exercised.
-        let big: Vec<u8> = (0..150_000u32).map(|i| i as u8).collect();
-        let expected = big.clone();
-        let send = async {
-            client_w.write_all(b"x").await.unwrap();
-            client_w.write_all(&big).await.unwrap();
-        };
-        let recv = async {
-            let mut got = vec![0u8; 1 + expected.len()];
-            server_r.read_exact(&mut got).await.unwrap();
-            assert_eq!(got[0], b'x');
-            assert_eq!(&got[1..], &expected[..]);
-        };
-        tokio::join!(send, recv);
-
-        server_w.write_all(b"reply").await.unwrap();
-        let mut got = [0u8; 5];
-        client_r.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"reply");
-    }
-
-    #[tokio::test]
-    async fn directions_use_different_keys_and_nonces_advance() {
-        let (mut client, mut server) = tunnel().await;
-        let mut first = Vec::new();
-        let mut second = Vec::new();
-        let mut other_direction = Vec::new();
-        client.send.seal(b"same", &mut first).unwrap();
-        client.send.seal(b"same", &mut second).unwrap();
-        server.send.seal(b"same", &mut other_direction).unwrap();
-        assert_ne!(first, second);
-        assert_ne!(first, other_direction);
-    }
-
-    async fn read_records(keys: TunnelKeys, wire: Vec<u8>) -> io::Result<Vec<u8>> {
-        let (mut reader, _) = keys.wrap(io::Cursor::new(wire), tokio::io::sink());
-        let mut out = Vec::new();
-        reader.read_to_end(&mut out).await?;
-        Ok(out)
-    }
-
-    #[tokio::test]
-    async fn replayed_record_is_rejected() {
-        let (mut client, server) = tunnel().await;
-        let mut wire = Vec::new();
-        client.send.seal(b"once", &mut wire).unwrap();
-        let replay = [wire.clone(), wire].concat();
-        assert_eq!(
-            read_records(server, replay).await.unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[tokio::test]
-    async fn reflected_record_is_rejected() {
-        let (mut client, _server) = tunnel().await;
-        let mut wire = Vec::new();
-        client.send.seal(b"mirror", &mut wire).unwrap();
-        assert!(read_records(client, wire).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn tampered_and_truncated_records_are_rejected() {
-        let (mut client, server) = tunnel().await;
-        let mut wire = Vec::new();
-        client.send.seal(b"payload", &mut wire).unwrap();
-        *wire.last_mut().unwrap() ^= 1;
-        assert!(read_records(server, wire).await.is_err());
-
-        let (mut client, server) = tunnel().await;
-        let mut wire = Vec::new();
-        client.send.seal(b"payload", &mut wire).unwrap();
-        wire.pop();
-        assert_eq!(
-            read_records(server, wire).await.unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-    }
-
-    #[tokio::test]
-    async fn oversize_record_length_is_rejected_before_allocation() {
-        let (_client, server) = tunnel().await;
-        let wire = u32::MAX.to_be_bytes().to_vec();
-        assert_eq!(
-            read_records(server, wire).await.unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-}
+#[path = "secure_tests.rs"]
+mod tests;

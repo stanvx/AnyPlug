@@ -10,24 +10,30 @@ this against a live tailnet yet.
 ## Server
 
 ```bash
-usbip-server --tailscale --no-confirm
+usbip-server --tailscale
+usbip-server pair        # once for each client, in another terminal
 ```
 
 `--tailscale` listens on this machine's Tailscale address only, for the USB/IP
-port as well as the API and metrics ports. Machines on the local network cannot
+port and the metrics port. The REST API stays on 127.0.0.1 unless `--api-bind`
+says otherwise. Machines on the local network cannot
 connect. If Tailscale is not connected the server exits instead of listening
 somewhere else; let the service manager restart it. It does not work with
 userspace networking, where the machine has no Tailscale network interface.
 
-Everyone in your tailnet whom the access rules allow to reach TCP port 3240 can
-import the devices. Narrow the rules if you share the tailnet.
+Only [paired](SETUP.md#pairing) computers can use the devices. With
+`--allow-unpaired` it is everyone in your tailnet whom the access rules allow to
+reach TCP port 3240; narrow the rules if you share the tailnet.
 
-Tailscale already encrypts the traffic, so `--encrypt` is not needed.
+Tailscale already encrypts the traffic. To avoid encrypting it twice, which
+costs about 0.1 ms per report, start the server with `--allow-plaintext` and
+connect with `usbip-client connect --plaintext`. The pairing is still checked.
 
 ## Client
 
 ```bash
 usbip-client discover --tailscale
+usbip-client pair couch-pc
 usbip-client list couch-pc
 usbip-client connect couch-pc 1-1
 ```
@@ -37,9 +43,7 @@ usbip-client connect couch-pc 1-1
 on port 3240 (`--port` for another one) and shows those that answer. Each has 2
 seconds, 16 are asked at a time. Peer data goes nowhere else.
 
-The REST API offers the same as `POST /api/scan/tailscale`. Unlike the other
-endpoints it cannot be read by web pages from other origins, since it reveals
-names in your tailnet.
+The REST API offers the same as `POST /api/scan/tailscale`.
 
 The daemon accepts names as well:
 

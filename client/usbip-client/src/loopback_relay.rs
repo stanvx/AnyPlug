@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tracing::warn;
 use usbip_core::error::{ErrorKind, UsbIpResult};
 use usbip_core::protocol::{encode_import_reply, encode_import_request, UsbIpDeviceEntry};
-use usbip_core::secure::SecureWriter;
+use usbip_core::secure::WireWriter;
 
 use crate::vhci::RemoteDevice;
 
@@ -61,11 +61,7 @@ impl LoopbackRelay {
     }
 
     /// Wait for the driver, then relay until either side ends the connection.
-    pub(crate) async fn run<R, W>(
-        self,
-        from_server: R,
-        to_server: SecureWriter<W>,
-    ) -> UsbIpResult<()>
+    pub(crate) async fn run<R, W>(self, from_server: R, to_server: WireWriter<W>) -> UsbIpResult<()>
     where
         R: AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
@@ -125,7 +121,7 @@ async fn relay<R, W>(
     mut from_driver: OwnedReadHalf,
     mut to_driver: OwnedWriteHalf,
     mut from_server: R,
-    mut to_server: SecureWriter<W>,
+    mut to_server: WireWriter<W>,
 ) -> UsbIpResult<()>
 where
     R: AsyncRead + Unpin,

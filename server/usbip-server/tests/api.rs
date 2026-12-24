@@ -26,6 +26,10 @@ use usbip_server::ExportRegistry;
 /// Serialise env-var manipulation across tests so they don't trip each other up.
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn access() -> usbip_server::api_access::ApiAccess {
+    usbip_server::api_access::ApiAccess::new("test-token".into(), &[], &[]).unwrap()
+}
+
 // ── Fakes ───────────────────────────────────────────────────────────
 
 /// Fake mDNS browser that returns a canned list of servers.
@@ -137,7 +141,7 @@ fn test_app_with_browser_and_lister_and_importer(
         })),
         latency_tx: api::new_latency_sender(),
     };
-    api::build_router(Arc::new(state))
+    api::build_router(Arc::new(state), access())
 }
 
 async fn post_json(
@@ -146,6 +150,8 @@ async fn post_json(
     body: &serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
     let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
         .uri(path)
         .method("POST")
         .header("content-type", "application/json")
@@ -165,6 +171,8 @@ async fn put_json(
     body: &serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
     let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
         .uri(path)
         .method("PUT")
         .header("content-type", "application/json")
@@ -179,7 +187,13 @@ async fn put_json(
 }
 
 async fn get_json(router: axum::Router, path: &str) -> (StatusCode, serde_json::Value) {
-    let req = axum::http::Request::builder().uri(path).method("GET").body(Body::empty()).unwrap();
+    let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
+        .uri(path)
+        .method("GET")
+        .body(Body::empty())
+        .unwrap();
     let resp = router.oneshot(req).await.unwrap();
     let status = resp.status();
     let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
@@ -272,8 +286,13 @@ async fn scan_with_no_body_defaults_to_five() {
     let browser = Arc::new(FakeBrowser::new(vec![]));
     let app = test_app_with_browser(browser.clone());
 
-    let req =
-        axum::http::Request::builder().method("POST").uri("/api/scan").body(Body::empty()).unwrap();
+    let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
+        .method("POST")
+        .uri("/api/scan")
+        .body(Body::empty())
+        .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(browser.last_timeout(), Some(5));
@@ -306,7 +325,7 @@ async fn devices_uses_lister_from_server_with_backend() {
     let server = Server::with_backend(ServerConfig::default(), Box::new(backend)).await.unwrap();
     let state = server.app_state(3241);
 
-    let router = api::build_router(Arc::new(state));
+    let router = api::build_router(Arc::new(state), access());
     let (status, body) = get_json(router, "/api/devices").await;
 
     assert_eq!(status, StatusCode::OK);
@@ -423,7 +442,7 @@ async fn disconnect_then_reconnect_round_trip() {
 
     // 1. First connect: imported.
     let (status, body) = post_json(
-        api::build_router(state.clone()),
+        api::build_router(state.clone(), access()),
         "/api/connect",
         &serde_json::json!({"host": "10.0.0.5", "port": 3240, "busid": "2-3"}),
     )
@@ -434,7 +453,7 @@ async fn disconnect_then_reconnect_round_trip() {
 
     // 2. Disconnect: removes the entry.
     let (status, body) = post_json(
-        api::build_router(state.clone()),
+        api::build_router(state.clone(), access()),
         "/api/disconnect",
         &serde_json::json!({"busid": "2-3"}),
     )
@@ -445,7 +464,7 @@ async fn disconnect_then_reconnect_round_trip() {
 
     // 3. Re-connect the same busid: must succeed (not "already exported").
     let (status, body) = post_json(
-        api::build_router(state),
+        api::build_router(state, access()),
         "/api/connect",
         &serde_json::json!({"host": "10.0.0.5", "port": 3240, "busid": "2-3"}),
     )
@@ -530,6 +549,7 @@ async fn put_config_persists_and_reloads() {
 #[tokio::test]
 async fn ws_events_forwards_latency_frames() {
     use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
     let browser = Arc::new(FakeBrowser::new(vec![]));
@@ -546,7 +566,7 @@ async fn ws_events_forwards_latency_frames() {
         latency_tx: latency_tx.clone(),
     });
 
-    let app = api::build_router(state.clone());
+    let app = api::build_router(state.clone(), access());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -554,8 +574,23 @@ async fn ws_events_forwards_latency_frames() {
     });
 
     // Connect a WS client.
-    let url = format!("ws://{}/api/events", addr);
-    let (mut ws, _resp) = tokio_tungstenite::connect_async(&url).await.expect("ws connect");
+    let connect = |protocols: &str, origin: Option<&str>| {
+        let mut request = format!("ws://{addr}/api/events").into_client_request().unwrap();
+        let headers = request.headers_mut();
+        headers.insert("sec-websocket-protocol", protocols.parse().unwrap());
+        if let Some(origin) = origin {
+            headers.insert("origin", origin.parse().unwrap());
+        }
+        tokio_tungstenite::connect_async(request)
+    };
+    let good = "anyplug.events, anyplug.token.test-token";
+    assert!(connect("anyplug.events", None).await.is_err());
+    assert!(connect("anyplug.events, anyplug.token.wrong", None).await.is_err());
+    // CORS does not apply to WebSockets, so this has to be checked here.
+    assert!(connect(good, Some("http://evil.example")).await.is_err());
+    let (mut ws, response) = connect(good, None).await.expect("ws connect");
+    // The token must not be echoed.
+    assert_eq!(response.headers()["sec-websocket-protocol"], "anyplug.events");
 
     // Drain the initial `connected` frame.
     let _ = ws.next().await.expect("first frame").expect("first frame ok");
@@ -610,16 +645,112 @@ async fn connect_accepts_names_and_optional_ports() {
     assert_eq!(called, expected.map(|(h, p)| (h.to_string(), p)));
 }
 
-/// Other web sites may use the API, but not read who is in the tailnet.
-#[tokio::test]
-async fn tailscale_scan_is_not_shared_with_other_origins() {
-    let app = test_app_with_browser(Arc::new(FakeBrowser::new(Vec::new())));
-    for (path, shared) in [("/api/scan", true), ("/api/scan/tailscale", false)] {
-        let request = axum::http::Request::post(path)
-            .header("origin", "http://other.example")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.headers().contains_key("access-control-allow-origin"), shared);
+// ── Access ──────────────────────────────────────────────────────────
+
+/// Status and CORS header of a request to an app that allows
+/// `http://console.example`.
+async fn request(
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Option<String>) {
+    let state = api::AppState {
+        start_time: std::time::Instant::now(),
+        exports: ExportRegistry::new(),
+        imports: Arc::default(),
+        device_lister: Arc::new(FixedDevices(vec![])),
+        mdns_browser: Arc::new(FakeBrowser::new(vec![])),
+        remote_importer: Arc::new(FailingImporter),
+        config: Arc::new(tokio::sync::RwLock::new(api::ApiConfig::default())),
+        latency_tx: api::new_latency_sender(),
+    };
+    let origins = ["http://console.example".to_string()];
+    let access =
+        usbip_server::api_access::ApiAccess::new("test-token".into(), &[], &origins).unwrap();
+    let mut request = axum::http::Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
+    let request = request.body(Body::empty()).unwrap();
+    let response = api::build_router(Arc::new(state), access).oneshot(request).await.unwrap();
+    let cors = response.headers().get("access-control-allow-origin");
+    (response.status(), cors.map(|v| v.to_str().unwrap().to_string()))
+}
+
+const HOST: (&str, &str) = ("host", "127.0.0.1:3241");
+const TOKEN: (&str, &str) = ("authorization", "Bearer test-token");
+
+#[tokio::test]
+async fn only_the_health_check_works_without_a_token() {
+    assert_eq!(request("GET", "/api/health", &[HOST]).await.0, StatusCode::OK);
+    for (method, path) in [
+        ("GET", "/api/status"),
+        ("GET", "/api/devices"),
+        ("GET", "/api/config"),
+        ("PUT", "/api/config"),
+        ("POST", "/api/scan"),
+        ("POST", "/api/scan/tailscale"),
+        ("POST", "/api/connect"),
+        ("POST", "/api/disconnect"),
+        ("GET", "/api/events"),
+        ("GET", "/api/openapi.json"),
+        ("GET", "/api/status?token=test-token"),
+        ("GET", "/nothing"),
+    ] {
+        assert_eq!(request(method, path, &[HOST]).await.0, StatusCode::UNAUTHORIZED, "{path}");
+        let wrong = ("authorization", "Bearer test-tokem");
+        assert_eq!(request(method, path, &[HOST, wrong]).await.0, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(request("GET", "/api/status", &[HOST, TOKEN]).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn other_web_sites_are_turned_away() {
+    for origin in ["http://evil.example", "null", "http://127.0.0.1:3000"] {
+        let headers = [HOST, TOKEN, ("origin", origin)];
+        let refused = (StatusCode::FORBIDDEN, None);
+        assert_eq!(request("GET", "/api/status", &headers).await, refused, "{origin}");
+        assert_eq!(request("GET", "/api/health", &headers).await, refused, "{origin}");
+        assert_eq!(request("OPTIONS", "/api/connect", &headers).await, refused, "{origin}");
+    }
+    // DNS rebinding: the attacker's name points here, and origin and host agree.
+    let rebound = [("host", "evil.example:3241"), TOKEN, ("origin", "http://evil.example:3241")];
+    assert_eq!(request("GET", "/api/status", &rebound).await.0, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(request("GET", "/api/status", &[TOKEN]).await.0, StatusCode::MISDIRECTED_REQUEST);
+}
+
+#[tokio::test]
+async fn allowed_web_sites_get_cors_headers() {
+    let origin = ("origin", "http://console.example");
+    let allowed = Some("http://console.example".to_string());
+    let (status, cors) = request("GET", "/api/status", &[HOST, TOKEN, origin]).await;
+    assert_eq!((status, cors), (StatusCode::OK, allowed.clone()));
+    // Without this the console could not see why it is refused.
+    let (status, cors) = request("GET", "/api/status", &[HOST, origin]).await;
+    assert_eq!((status, cors), (StatusCode::UNAUTHORIZED, allowed.clone()));
+    let method = ("access-control-request-method", "POST");
+    let (status, cors) = request("OPTIONS", "/api/connect", &[HOST, origin, method]).await;
+    assert_eq!((status, cors), (StatusCode::OK, allowed));
+    let own = ("origin", "http://127.0.0.1:3241");
+    assert_eq!(request("GET", "/api/status", &[HOST, TOKEN, own]).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn put_config_rejects_bad_addresses_and_equal_ports() {
+    let _guard = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("ANYPLUG_CONFIG_PATH", dir.path().join("server.toml")) };
+    for body in [
+        serde_json::json!({"bind_address": "1.2.3"}),
+        serde_json::json!({"bind_address": "a b"}),
+        serde_json::json!({"bind_address": "x\ny"}),
+        serde_json::json!({"bind_address": ""}),
+        serde_json::json!({"port": 3241}),
+    ] {
+        let router = test_app_with_browser(Arc::new(FakeBrowser::new(vec![])));
+        let (status, _) = put_json(router, "/api/config", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert!(!dir.path().join("server.toml").exists());
+    unsafe { std::env::remove_var("ANYPLUG_CONFIG_PATH") };
 }

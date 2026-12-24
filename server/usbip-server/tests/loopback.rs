@@ -83,7 +83,7 @@ async fn reply_header_has_zeroed_addressing_fields() {
 async fn bandwidth_limit_still_delivers_everything() {
     let dev = device("1-1");
     let limit = BandwidthLimit { bytes_per_sec: 2000 };
-    let config = ServerConfig { per_client_bandwidth: Some(limit), ..ServerConfig::default() };
+    let config = ServerConfig { per_client_bandwidth: Some(limit), ..open_to_all() };
     let server = TestServer::start(config, FakeBackend::with_devices(vec![dev.clone()])).await;
     let mut client = RawClient::import(server.addr, "1-1").await;
     for seqnum in 1..=3 {
@@ -305,7 +305,7 @@ async fn disconnect_with_urbs_in_flight_releases_the_device() {
 
 #[tokio::test]
 async fn allowlist_applies_to_list_and_import() {
-    let config = ServerConfig { allowed_vid_pid: vec![(0x1234, 1)], ..ServerConfig::default() };
+    let config = ServerConfig { allowed_vid_pid: vec![(0x1234, 1)], ..open_to_all() };
     let server = TestServer::start(config, FakeBackend::with_devices(vec![device("1-1")])).await;
     assert_eq!(devlist(&server).await, [0x01, 0x11, 0x00, 0x05, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(RawClient::request(server.addr, "1-1").await.1, STATUS_ST_NODEV);
@@ -313,7 +313,7 @@ async fn allowlist_applies_to_list_and_import() {
 
 #[tokio::test]
 async fn encryption_can_be_required() {
-    let config = ServerConfig { encryption_enabled: true, ..ServerConfig::default() };
+    let config = ServerConfig { encryption_enabled: true, ..open_to_all() };
     let dev = device("1-1");
     let server = TestServer::start(config, FakeBackend::with_devices(vec![dev.clone()])).await;
     assert_eq!(devlist(&server).await, [0x01, 0x11, 0x00, 0x05, 0, 0, 0, 1]);
@@ -340,7 +340,7 @@ async fn unplugging_ends_the_session_and_replugging_works() {
     let dev = device("1-1");
     let backend = FakeBackend::with_devices(vec![dev.clone(), device("1-2")]);
     let bus = backend.bus();
-    let server = TestServer::start(ServerConfig::default(), backend).await;
+    let server = TestServer::start(open_to_all(), backend).await;
     let mut client = RawClient::import(server.addr, "1-1").await;
     let mut other = RawClient::import(server.addr, "1-2").await;
     client.submit(&submit_in(1, 1, 64), &[]).await;

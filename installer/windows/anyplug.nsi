@@ -84,10 +84,12 @@ Section "AnyPlug (required)" SecMain
   FileOpen $0 "$INSTDIR\install-service.bat" w
   FileWrite $0 '@echo off$\r$\n'
   FileWrite $0 'net session >nul 2>&1 || (echo Right-click this and choose "Run as administrator". & pause & exit /b 1)$\r$\n'
-  FileWrite $0 'sc create AnyPlug binPath= "\"$INSTDIR\anyplug.exe\" serve --service --no-confirm" start= auto$\r$\n'
+  FileWrite $0 'sc create AnyPlug binPath= "\"$INSTDIR\anyplug.exe\" serve --service" start= auto$\r$\n'
   FileWrite $0 'sc description AnyPlug "Shares USB devices that use the WinUSB driver"$\r$\n'
   FileWrite $0 'netsh advfirewall firewall add rule name="AnyPlug" dir=in action=allow protocol=TCP localport=3240 profile=private program="$INSTDIR\anyplug.exe"$\r$\n'
   FileWrite $0 'sc start AnyPlug$\r$\n'
+  FileWrite $0 'echo Only paired computers can use the devices. Pairing the first one now:$\r$\n'
+  FileWrite $0 '"$INSTDIR\anyplug.exe" pair --service$\r$\n'
   FileWrite $0 'pause$\r$\n'
   FileClose $0
 

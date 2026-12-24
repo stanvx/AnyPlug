@@ -16,10 +16,13 @@
 pub mod address;
 pub mod descriptor;
 pub mod error;
+pub mod keyring;
 pub mod net;
+pub mod pairing_code;
 pub mod pool;
 pub mod protocol;
 pub mod secure;
+pub mod state;
 pub mod tailscale;
 pub mod urb;
 pub mod wire;

@@ -1,5 +1,6 @@
 //! Imports devices from other servers on behalf of the REST API.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::api::RemoteImporter;
@@ -7,10 +8,12 @@ use crate::api::RemoteImporter;
 /// Build the platform's `RemoteImporter`.
 ///
 /// Importing needs the `vhci_hcd` kernel driver, so it is Linux-only for now.
-/// The driver is looked up on the first import, not here.
-pub fn build_remote_importer() -> Arc<dyn RemoteImporter + Send + Sync> {
+/// The driver is looked up on the first import, not here. `state_dir` has the
+/// keys of paired servers.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn build_remote_importer(state_dir: Option<PathBuf>) -> Arc<dyn RemoteImporter + Send + Sync> {
     #[cfg(target_os = "linux")]
-    return Arc::new(vhci::VhciImporter::default());
+    return Arc::new(vhci::VhciImporter::new(state_dir));
     #[cfg(not(target_os = "linux"))]
     return Arc::new(unsupported::UnsupportedImporter);
 }
@@ -18,6 +21,7 @@ pub fn build_remote_importer() -> Arc<dyn RemoteImporter + Send + Sync> {
 #[cfg(target_os = "linux")]
 mod vhci {
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use usbip_client::{Client, ClientConfig, ImportedDevice};
@@ -28,12 +32,16 @@ mod vhci {
     use crate::api::RemoteImporter;
 
     /// `RemoteImporter` backed by `usbip_client::Client`.
-    #[derive(Default)]
     pub struct VhciImporter {
+        state_dir: Option<PathBuf>,
         devices: Mutex<HashMap<String, ImportedDevice>>,
     }
 
     impl VhciImporter {
+        pub fn new(state_dir: Option<PathBuf>) -> Self {
+            Self { state_dir, devices: Mutex::default() }
+        }
+
         fn devices(&self) -> MutexGuard<'_, HashMap<String, ImportedDevice>> {
             self.devices.lock().unwrap_or_else(PoisonError::into_inner)
         }
@@ -47,7 +55,10 @@ mod vhci {
             if self.devices().get(busid).is_some_and(|d| !d.is_closed()) {
                 return Err(ErrorKind::DeviceBusy(format!("{busid} is already imported")).into());
             }
-            let client = Client::new(ClientConfig::default())?;
+            let client = Client::new(ClientConfig {
+                state_dir: self.state_dir.clone(),
+                ..ClientConfig::default()
+            })?;
             let device =
                 tokio::runtime::Handle::current().block_on(client.import_device(addr, busid))?;
             let entry = device.device_entry.clone();

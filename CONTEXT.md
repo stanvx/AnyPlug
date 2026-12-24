@@ -77,9 +77,21 @@ TCP port carrying raw USB/IP protocol packets — URBs, descriptors,
 isochronous data. The core passthrough data path between server and client.
 _Avoid_: USB port, data port, main port
 
+**Pairing**:
+Making a server and a client remember each other's identity key, once, with a
+pairing code. A server serves only paired clients unless it runs with
+`--allow-unpaired`.
+_Avoid_: Confirmation, login, registration
+
+**Session**:
+The authenticated connection of two paired computers, encrypted unless both
+sides chose otherwise ([PROTOCOL.md, section 5](PROTOCOL.md)).
+_Avoid_: Tunnel, secure channel
+
 **API port** (default 3241):
 TCP port for the REST API and WebSocket event stream (latency telemetry,
-connection state). Only active when `--api-port` is set.
+connection state). Only active when `--api-port` is set, on 127.0.0.1 unless
+`--api-bind` is given, and only usable with the API token.
 _Avoid_: Admin port, management port, HTTP port
 
 **mDNS port** (default 5353):

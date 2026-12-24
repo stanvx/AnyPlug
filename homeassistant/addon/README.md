@@ -25,7 +25,9 @@ The add-on runs the `usbip-server` binary inside an Alpine container with full U
 |-----------------|-----------|---------|------------------------------------------------|
 | `port`          | integer   | `3240`  | TCP port for USB/IP server connections         |
 | `metrics_port`  | integer   | `0`     | API / metrics endpoint port (`0` = disabled)   |
-| `encryption`    | boolean   | `false` | Enable AES-256-GCM encryption                  |
+| `encryption`    | boolean   | `false` | Refuse everything but paired and encrypted clients |
+| `allow_unpaired` | boolean  | `false` | Serve anybody on the network, without pairing  |
+| `show_pairing_code` | boolean | `true` | Show a pairing code in the log at every start |
 | `allowlist`     | list[str] | `[]`    | Restrict to specific VID:PID pairs (empty = all) |
 
 ### Port
@@ -36,9 +38,17 @@ The main USB/IP protocol port. Must match the port configured on AnyPlug clients
 
 Reserved for a future release that will expose a REST API with health checks and connection metrics on this port. Set to `0` (default) to disable.
 
-### Encryption
+### Pairing
 
-When enabled, all data between server and client is encrypted using AES-256-GCM with X25519 ECDH key exchange. Both sides must enable encryption.
+Only paired computers can see and use the devices. To pair one, restart the add-on, open its log and enter the code from there on the other computer within 10 minutes:
+
+```bash
+usbip-client pair <ha-host> XXXX-XXXX-XXXX
+```
+
+Turn `show_pairing_code` off afterwards. Paired connections are encrypted.
+
+The `usbip` tool of Linux and the AnyPlug Android app cannot pair yet. They need `allow_unpaired`, which lets everybody who can reach the port read your keyboards and write to your drives.
 
 ### Allowlist
 
@@ -60,7 +70,7 @@ The add-on requires `host_network: true` to discover USB devices attached to the
 
 - Devices are served read-write — connected clients have full USB access to exported devices
 - Use `allowlist` to restrict which devices are visible
-- Enable `encryption` for untrusted networks
+- Leave `allow_unpaired` off unless you trust everybody on the network
 - Consider running only when needed — stop the add-on when not in use
 
 ## Troubleshooting
@@ -68,7 +78,7 @@ The add-on requires `host_network: true` to discover USB devices attached to the
 **No devices shown on client:**
 - Verify USB device is physically connected to the HA host
 - Check add-on logs for `[ANYPLUG]` messages
-- Run `usbip list -r <ha-host>` from the client
+- Run `usbip-client list <ha-host>` from the client; it says if pairing is missing
 
 **Permission errors:**
 - Ensure add-on has `full_access: true` and `privileged` flags enabled

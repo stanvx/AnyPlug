@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use usbip_core::error::UsbIpResult;
+use usbip_core::keyring::Keyring;
 use usbip_server::{Server, ServerConfig};
 
 /// A server that can be started and stopped.
@@ -47,6 +48,11 @@ impl Sharing {
 
     pub fn is_running(&self) -> bool {
         self.running.as_ref().is_some_and(|r| !r.task.is_finished())
+    }
+
+    /// The keys of the running server.
+    pub fn keyring(&self) -> Option<&Keyring> {
+        self.running.as_ref().filter(|_| self.is_running())?.server.keyring()
     }
 
     /// Port, and the number of devices in use by others, while running.

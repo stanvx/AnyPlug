@@ -16,6 +16,10 @@ use usbip_server::api::DeviceLister;
 use usbip_server::usb_backend::make_test_entry;
 use usbip_server::ExportRegistry;
 
+fn access() -> usbip_server::api_access::ApiAccess {
+    usbip_server::api_access::ApiAccess::new("test-token".into(), &[], &[]).unwrap()
+}
+
 // ── Mock device manager ────────────────────────────────────────────
 
 struct MockDeviceManager;
@@ -70,7 +74,7 @@ fn test_app_with_exports(exports: Arc<ExportRegistry>) -> axum::Router {
         })),
         latency_tx: usbip_server::api::new_latency_sender(),
     };
-    api::build_router(Arc::new(state))
+    api::build_router(Arc::new(state), access())
 }
 
 /// Empty mDNS browser for tests that don't exercise /api/scan.
@@ -87,7 +91,13 @@ async fn get_json(router: axum::Router, path: &str) -> (StatusCode, serde_json::
     use axum::body::Body;
     use tower::util::ServiceExt;
 
-    let req = axum::http::Request::builder().uri(path).method("GET").body(Body::empty()).unwrap();
+    let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
+        .uri(path)
+        .method("GET")
+        .body(Body::empty())
+        .unwrap();
 
     let resp = router.oneshot(req).await.unwrap();
     let status = resp.status();
@@ -109,6 +119,8 @@ async fn post_json(
     use tower::util::ServiceExt;
 
     let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
         .uri(path)
         .method("POST")
         .header("content-type", "application/json")
@@ -259,6 +271,8 @@ async fn test_unknown_route_returns_404() {
 
     let app = test_app();
     let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
         .uri("/api/nonexistent")
         .method("GET")
         .body(Body::empty())
@@ -365,7 +379,7 @@ async fn test_post_connect_calls_importer_and_records_import() {
         })),
         latency_tx: usbip_server::api::new_latency_sender(),
     };
-    let app = usbip_server::api::build_router(Arc::new(state));
+    let app = usbip_server::api::build_router(Arc::new(state), access());
 
     let (status, body) = post_json(
         app,
@@ -446,7 +460,7 @@ async fn test_post_disconnect_calls_importer_abort() {
         })),
         latency_tx: usbip_server::api::new_latency_sender(),
     };
-    let app = usbip_server::api::build_router(Arc::new(state));
+    let app = usbip_server::api::build_router(Arc::new(state), access());
 
     let (status, body) =
         post_json(app, "/api/disconnect", &serde_json::json!({"busid": "1-1"})).await;

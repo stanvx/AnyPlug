@@ -6,10 +6,14 @@
 // Ctrl-C would not reach it, so devices could not be detached. The window hides
 // the console instead, see `hide_own_console`.
 
+use std::time::Duration;
+
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use usbip_core::error::UsbIpError;
-use usbip_server::ServerConfig;
+use usbip_core::keyring::{Keyring, Role};
+use usbip_core::pairing_code::PairingCode;
+use usbip_server::{pairing_cli, ServerConfig};
 
 mod connect;
 mod gui;
@@ -42,11 +46,22 @@ enum Commands {
         #[arg(long = "allow", value_name = "VID:PID", value_parser = parse_vid_pid)]
         allowed: Vec<(u16, u16)>,
 
-        /// Silence the warning that any client may connect
+        /// Let computers in that are not paired, without encryption. Needed
+        /// for the usbip tool of Linux
         #[arg(long)]
+        allow_unpaired: bool,
+
+        /// Old name of --allow-unpaired
+        #[arg(long, hide = true)]
         no_confirm: bool,
 
-        /// Only accept encrypted connections
+        /// Let paired computers leave the USB data unencrypted. Only for
+        /// networks that protect the traffic themselves, such as Tailscale
+        #[arg(long, conflicts_with = "encrypt")]
+        allow_plaintext: bool,
+
+        /// Only paired computers and encrypted connections, whatever the other
+        /// options say
         #[arg(long)]
         encrypt: bool,
 
@@ -70,7 +85,7 @@ enum Commands {
         #[arg(long)]
         no_reconnect: bool,
 
-        /// Encrypt the connection (AnyPlug servers only)
+        /// Fail if the server is not paired; paired ones are always encrypted
         #[arg(long)]
         encrypt: bool,
 
@@ -91,6 +106,39 @@ enum Commands {
         encrypt: bool,
     },
 
+    /// Show a code with which another computer can use the devices of this one
+    Pair {
+        #[command(flatten)]
+        of: Installation,
+
+        /// Minutes until the code expires
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
+        minutes: u64,
+    },
+
+    /// Pair with a server that shows a code
+    PairWith {
+        server: String,
+
+        /// Such as 7K2M-Q9XD-4HVT
+        code: PairingCode,
+    },
+
+    /// List the computers that are paired with this one
+    Paired {
+        #[command(flatten)]
+        of: Installation,
+    },
+
+    /// Remove a paired computer
+    Unpair {
+        #[command(flatten)]
+        of: Installation,
+
+        /// Name or fingerprint from the list
+        computer: String,
+    },
+
     /// Search the local network for servers
     Discover,
 
@@ -103,6 +151,21 @@ enum Commands {
     /// Open the window
     #[command(alias = "g")]
     Gui,
+}
+
+#[derive(clap::Args)]
+struct Installation {
+    /// Use the keys of the AnyPlug service instead of those of your account.
+    /// Needs an administrator prompt
+    #[arg(long)]
+    service: bool,
+}
+
+impl Installation {
+    fn keyring(&self) -> anyhow::Result<Keyring> {
+        let path = self.service.then(service::state_dir).transpose()?;
+        Ok(Keyring::open(path.as_deref())?)
+    }
 }
 
 fn parse_vid_pid(s: &str) -> Result<(u16, u16), String> {
@@ -130,13 +193,27 @@ fn main() {
 
 fn run(command: Commands) -> anyhow::Result<()> {
     match command {
-        Commands::Serve { bind, port, allowed, no_confirm, encrypt, service } => {
+        Commands::Serve {
+            bind,
+            port,
+            allowed,
+            allow_unpaired,
+            no_confirm,
+            allow_plaintext,
+            encrypt,
+            service,
+        } => {
+            if no_confirm {
+                tracing::warn!("--no-confirm is deprecated, use --allow-unpaired");
+            }
             let config = ServerConfig {
                 bind_address: bind,
                 port,
                 allowed_vid_pid: allowed,
-                require_confirmation: !no_confirm,
+                require_pairing: !(allow_unpaired || no_confirm),
+                allow_plaintext,
                 encryption_enabled: encrypt,
+                state_dir: service.then(service::state_dir).transpose()?,
                 ..ServerConfig::default()
             };
             if service {
@@ -151,6 +228,30 @@ fn run(command: Commands) -> anyhow::Result<()> {
             runtime()?.block_on(connect::connect(options))
         },
         Commands::List { server, encrypt } => runtime()?.block_on(connect::list(&server, encrypt)),
+        Commands::Pair { of, minutes } => {
+            let keyring = of.keyring()?;
+            runtime()?.block_on(async {
+                let signal = usbip_client::console::termination_signal()?;
+                tokio::select! {
+                    paired = pairing_cli::pair(&keyring, Duration::from_secs(minutes * 60)) => {
+                        Ok(paired?)
+                    },
+                    _ = signal => Ok(()),
+                }
+            })
+        },
+        Commands::PairWith { server, code } => runtime()?.block_on(connect::pair(&server, &code)),
+        Commands::Paired { of } => {
+            let keyring = of.keyring()?;
+            pairing_cli::list(&keyring, Role::Client)?;
+            Ok(pairing_cli::list(&keyring, Role::Server)?)
+        },
+        Commands::Unpair { of, computer } => {
+            let keyring = of.keyring()?;
+            let client = pairing_cli::revoke(&keyring, Role::Client, &computer);
+            let server = pairing_cli::revoke(&keyring, Role::Server, &computer);
+            Ok(client.or(server)?)
+        },
         Commands::Discover => {
             let servers = runtime()?.block_on(connect::discover())?;
             if servers.is_empty() {

@@ -16,7 +16,7 @@ Diagnostic procedures and solutions for common USB/IP passthrough issues.
 - [Android Issues](#android-issues)
 - [Windows Issues](#windows-issues)
 - [mDNS Discovery Issues](#mdns-discovery-issues)
-- [Encryption Issues](#encryption-issues)
+- [Pairing and Encryption](#pairing-and-encryption)
 - [Logs and Debugging](#logs-and-debugging)
 
 ---
@@ -81,7 +81,7 @@ nmap -p 3240 192.168.1.100  # Filtered vs closed
 | Cause | Fix |
 |-------|-----|
 | Device already exported | Use different device or disconnect other clients |
-| Encryption mismatch | Both sides must use `--encrypt` or neither |
+| Old AnyPlug version with `--encrypt` | Update it, its encryption is no longer accepted |
 | Protocol version mismatch | Ensure same binary version (`0x0111`) |
 | Server crashed mid-handshake | Restart server; check logs |
 
@@ -234,22 +234,23 @@ Client waits 2 seconds by default for mDNS responses. Increase timeout in `disco
 
 ---
 
-## Encryption Issues
+## Pairing and Encryption
 
-### "Crypto handshake failed"
+### "the server only serves paired computers"
 
-- Both sides must use `--encrypt` flag. Mixed mode is rejected.
-- Ensure `ring` crate dependencies available: on Linux, `sudo apt install clang libclang-dev`.
+Run `usbip-server pair` on the server and `usbip-client pair HOST CODE` on the client, see [SETUP.md](SETUP.md#pairing). The kernel's `usbip` tool only reports `Request Failed`; it cannot pair and needs `usbip-server --allow-unpaired`.
 
-### "Decryption failed / authentication tag mismatch"
+### "pair" warns that no running server uses the folder
 
-- Data corruption in transit. Ensure `tcp_nodelay=true` (default).
-- Key mismatch: client and server must derive same session key.
-- Proxies or load balancers that modify packets will break encryption.
+The server runs as another user, or in a container. Run `pair` as that user (`sudo usbip-server pair`), with the same `ANYPLUG_STATE_DIR`, or with `docker exec`. For the Windows service use `anyplug.exe pair --service` as administrator.
 
-### Performance degradation with encryption
+### The code is refused
 
-AES-256-GCM adds ~12 bytes nonce + ~16 bytes auth tag per message. On underpowered Android devices, encryption may cause noticeable latency. Consider Ethernet over Wi-Fi. See [PERFORMANCE.md](PERFORMANCE.md#encryption-overhead).
+A code works once, expires after 5 minutes (`--minutes` changes that) and is withdrawn after 5 wrong attempts. Get a new one.
+
+### Paired before, refused now
+
+The server has another identity, for example a container without a volume, or the client was removed with `usbip-server revoke`. Pair again. `usbip-server clients` and `usbip-client servers` show both sides. The client does not switch to an unprotected connection at an address where it has met a paired server; `usbip-client unpair NAME` makes it forget the server.
 
 ---
 
@@ -300,5 +301,5 @@ TRACE usbip_server::usb: URB seqnum=1025 ep=0x81 dir=IN flags=0x0200 actual=64 d
 | Force feedback not working on non-rooted Android | By design (no kernel VHCI) | Use rooted device or Linux client |
 | usbip-win2 requires a restart after installing or removing it | Known limitation of that driver | Restart Windows |
 | mDNS not working across VLANs | mDNS protocol limit | Use direct IP: `usbip-client --connect <IP>:3240` |
-| Encryption adds latency on Raspberry Pi | Expected (no HW AES) | Disable encryption on LAN |
+| Encryption adds latency on Raspberry Pi | Expected (no HW AES) | `--plaintext` on a network that is protected otherwise, see [PERFORMANCE.md](PERFORMANCE.md#encryption) |
 | Some USB 3.0 ports give enumeration issues on certain devices | Known hardware quirk | Use USB 2.0 port |

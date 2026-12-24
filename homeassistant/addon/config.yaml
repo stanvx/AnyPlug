@@ -28,6 +28,8 @@ options:
   port: 3240
   metrics_port: 0
   encryption: false
+  allow_unpaired: false
+  show_pairing_code: true
   allowlist: []
 schema:
   port:
@@ -45,7 +47,15 @@ schema:
   encryption:
     type: boolean
     default: false
-    description: "Enable AES-256-GCM encryption for all connections"
+    description: "Refuse every client that is not paired and encrypted, even with allow_unpaired"
+  allow_unpaired:
+    type: boolean
+    default: false
+    description: "Let anybody on the network use the devices without pairing. Needed for the usbip tool of Linux and for the AnyPlug Android app"
+  show_pairing_code:
+    type: boolean
+    default: true
+    description: "Show a pairing code in the log at every start, valid for 10 minutes. Turn it off once your computers are paired"
   allowlist:
     type: list
     default: []

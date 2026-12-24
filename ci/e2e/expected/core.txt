@@ -10,4 +10,7 @@ detach_and_reimport
 import_over_ipv6
 server_killed_while_attached
 gadget_unplugged_while_attached
+paired_import
+paired_mass_storage
+paired_plaintext_import
 hid_latency

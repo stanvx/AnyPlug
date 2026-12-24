@@ -115,6 +115,10 @@ pub enum ErrorKind {
     #[error("Encryption error: {0}")]
     Encryption(String),
 
+    /// The two computers do not know each other's keys, or not any more.
+    #[error("{0}")]
+    NotPaired(String),
+
     #[error("Serialization error: {0}")]
     Serialization(String),
 }
@@ -153,6 +157,7 @@ impl ErrorKind {
             ErrorKind::DeviceNotFound(_)
             | ErrorKind::DeviceBusy(_)
             | ErrorKind::NotSupported(_)
+            | ErrorKind::NotPaired(_)
             | ErrorKind::Protocol(_)
             | ErrorKind::InvalidMessage(_) => ErrorCategory::Permanent,
 

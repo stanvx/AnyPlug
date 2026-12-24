@@ -10,9 +10,11 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[cfg(unix)]
 use usbip_client::daemon::{termination_signal, DaemonCommand, DaemonConfig, DaemonManager};
-use usbip_client::{Client, ClientConfig};
+use usbip_client::{Client, ClientConfig, Security};
 use usbip_core::address::ServerAddr;
-use usbip_core::error::UsbIpResult;
+use usbip_core::error::{ErrorKind, UsbIpResult};
+use usbip_core::keyring::Role;
+use usbip_core::pairing_code::PairingCode;
 use usbip_core::tailscale::TailscaleServer;
 use usbip_core::USBIP_PORT;
 
@@ -24,8 +26,47 @@ struct Cli {
     command: Commands,
 }
 
+/// Paired servers are always authenticated and encrypted. A server that was
+/// never paired is used without protection, unless one of these is given.
+#[derive(clap::Args, Clone, Copy)]
+struct SecurityArgs {
+    /// Fail if the server is not paired
+    #[arg(long)]
+    encrypt: bool,
+    /// Authenticate a paired server, but do not encrypt the USB data. Somebody
+    /// on the way could then read it or take over the connection. Only for
+    /// networks that protect the traffic themselves, such as Tailscale. The
+    /// server needs --allow-plaintext
+    #[arg(long, conflicts_with = "encrypt")]
+    plaintext: bool,
+}
+
+impl SecurityArgs {
+    fn get(self) -> Security {
+        Security::from_flags(self.encrypt, self.plaintext)
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Pair with a server, so that it lets this computer use its devices
+    Pair {
+        /// Server: host name or IP address, optionally with :port
+        server: ServerAddr,
+        /// Code shown by `usbip-server pair` on the server; asked for if left
+        /// out
+        code: Option<PairingCode>,
+        /// Name of this computer in the list of the server
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List the paired servers
+    Servers,
+    /// Forget a paired server
+    Unpair {
+        /// Name, address or fingerprint from the list
+        server: String,
+    },
     /// Discover USB/IP servers on the local network (mDNS) or in a tailnet
     Discover {
         /// Ask the online peers of the local Tailscale client instead
@@ -39,9 +80,8 @@ enum Commands {
     List {
         /// Server: host name or IP address, optionally with :port
         server: ServerAddr,
-        /// Use an encrypted tunnel (AnyPlug servers only)
-        #[arg(long)]
-        encrypt: bool,
+        #[command(flatten)]
+        security: SecurityArgs,
     },
     /// Import a USB device from a server (foreground mode)
     Connect {
@@ -52,10 +92,8 @@ enum Commands {
         /// Don't auto-reconnect on disconnect
         #[arg(long)]
         no_reconnect: bool,
-        /// Use an encrypted tunnel (AnyPlug servers only). Protects against
-        /// eavesdropping, but does not verify the identity of the server
-        #[arg(long)]
-        encrypt: bool,
+        #[command(flatten)]
+        security: SecurityArgs,
     },
     /// Run as persistent background daemon
     #[cfg(unix)]
@@ -85,9 +123,8 @@ enum DaemonCtlAction {
         server: ServerAddr,
         /// Device bus ID to import
         busid: String,
-        /// Use an encrypted tunnel (AnyPlug servers only)
-        #[arg(long)]
-        encrypt: bool,
+        #[command(flatten)]
+        security: SecurityArgs,
     },
     /// Tell the daemon to disconnect a device
     Disconnect {
@@ -100,8 +137,28 @@ enum DaemonCtlAction {
     Shutdown,
 }
 
+/// Keeps the code out of the process list and the shell history.
+fn ask_code() -> UsbIpResult<PairingCode> {
+    eprint!("Pairing code: ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    line.parse()
+}
+
+fn computer_name() -> String {
+    gethostname::gethostname().to_string_lossy().into_owned()
+}
+
 #[tokio::main]
-async fn main() -> UsbIpResult<()> {
+async fn main() {
+    if let Err(e) = run().await {
+        tracing::debug!(correlation_id = %e.correlation_id(), category = %e.category(), "failed");
+        eprintln!("Error: {}", e.kind());
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> UsbIpResult<()> {
     tracing_subscriber::registry()
         .with(fmt::layer())
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
@@ -130,8 +187,42 @@ async fn main() -> UsbIpResult<()> {
             }
         },
 
-        Commands::List { server, encrypt } => {
-            let config = ClientConfig { use_mdns: false, encrypt, ..Default::default() };
+        Commands::Pair { server, code, name } => {
+            let code = match code {
+                Some(code) => code,
+                None => ask_code()?,
+            };
+            let name = name.unwrap_or_else(computer_name);
+            let client = Client::new(ClientConfig::default())?;
+            let paired = client.pair(server.clone(), &code, &name).await?;
+            println!("Paired with {} ({}).", paired.name, paired.key.fingerprint());
+            println!("Its devices: usbip-client list {server}");
+        },
+
+        Commands::Servers => {
+            let servers = Client::new(ClientConfig::default())?.keyring()?.peers(Role::Server)?;
+            if servers.is_empty() {
+                println!("Not paired with any server.");
+            }
+            for server in servers {
+                let addresses = server.addresses.join(", ");
+                println!("  {}  {}  {addresses}", server.name, server.key.fingerprint());
+            }
+        },
+
+        Commands::Unpair { server } => {
+            let keyring = Client::new(ClientConfig::default())?.keyring()?;
+            let removed = keyring.revoke(Role::Server, &server)?;
+            if removed.is_empty() {
+                let message = format!("no paired server is called {server:?}");
+                return Err(ErrorKind::NotPaired(message).into());
+            }
+            removed.iter().for_each(|s| println!("Forgot {} ({})", s.name, s.key.fingerprint()));
+        },
+
+        Commands::List { server, security } => {
+            let security = security.get();
+            let config = ClientConfig { use_mdns: false, security, ..Default::default() };
             let client = Client::new(config)?;
             let devices = client.list_remote_devices(server.clone()).await?;
 
@@ -151,11 +242,11 @@ async fn main() -> UsbIpResult<()> {
             }
         },
 
-        Commands::Connect { server, busid, no_reconnect, encrypt } => {
+        Commands::Connect { server, busid, no_reconnect, security } => {
             let config = ClientConfig {
                 use_mdns: false,
                 auto_reconnect: !no_reconnect,
-                encrypt,
+                security: security.get(),
                 ..Default::default()
             };
             connect(Client::new(config)?, server, &busid).await?;
@@ -207,8 +298,9 @@ async fn main() -> UsbIpResult<()> {
             }
 
             let cmd = match action {
-                DaemonCtlAction::Connect { server, busid, encrypt } => {
-                    DaemonCommand::Connect { server, busid, encrypt }
+                DaemonCtlAction::Connect { server, busid, security } => {
+                    let SecurityArgs { encrypt, plaintext } = security;
+                    DaemonCommand::Connect { server, busid, encrypt, plaintext }
                 },
                 DaemonCtlAction::Disconnect { busid } => DaemonCommand::Disconnect { busid },
                 DaemonCtlAction::Status => DaemonCommand::Status,
@@ -257,7 +349,7 @@ fn print_tailscale_servers(servers: &[TailscaleServer]) {
         let devices = match server.devices {
             Some(1) => "1 device".to_string(),
             Some(count) => format!("{count} devices"),
-            None => "needs --encrypt".to_string(),
+            None => "only for paired computers".to_string(),
         };
         let address = ServerAddr::new(server.host.as_str(), server.port);
         println!("  {address}  {}  {devices}  {}", server.address, server.path);

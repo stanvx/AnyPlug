@@ -3,6 +3,9 @@
 # Host networking lets the server hear USB hotplug events and announce itself
 # over mDNS. Exporting a device means taking it away from its kernel driver,
 # which needs a privileged container and the live /dev/bus/usb.
+#
+# Pair a client:       docker exec anyplug-server usbip-server pair
+# Show the API token:  docker exec anyplug-server usbip-server token
 services:
   anyplug-server:
     build: .
@@ -12,4 +15,11 @@ services:
     privileged: true
     volumes:
       - /dev/bus/usb:/dev/bus/usb
+      - anyplug-state:/var/lib/anyplug
+    # The REST API is off. This turns it on, for this host only:
+    # command: ["--bind", "0.0.0.0", "--port", "3240", "--api-port", "3241"]
     restart: unless-stopped
+
+# Who is paired, and the API token.
+volumes:
+  anyplug-state:

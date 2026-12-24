@@ -11,7 +11,7 @@ use usbip_core::error::{UsbIpError, UsbIpResult};
 use usbip_core::protocol::UsbIpDeviceEntry;
 
 use crate::client::ClientConfig;
-use crate::connection::{Connection, TunnelReader, TunnelWriter};
+use crate::connection::{Connection, TunnelReader, TunnelWriter, Wire};
 use crate::vhci::{AttachStream, VhciBackend, VhciPort};
 
 /// How often the driver is asked whether the device is still attached.
@@ -38,16 +38,16 @@ impl Attachment {
         if vhci.connects_itself() {
             return crate::dialed::attach(vhci, addr, busid, config).await;
         }
-        let mut connection = Connection::open(addr, config).await?;
-        let entry = connection.import(busid).await?;
+        let connection = Connection::open(addr, config).await?;
+        let (entry, wire) = connection.import(busid).await?;
 
-        let (stream, relay) = match connection {
-            Connection::Plain(stream) => {
+        let (stream, relay) = match wire {
+            Wire::Plain(stream) => {
                 let stream = stream.into_std()?;
                 stream.set_nonblocking(false)?;
                 (AttachStream::Tcp(stream), None)
             },
-            Connection::Secure(tunnel) => {
+            Wire::Secure(tunnel) => {
                 let (stream, relay) = start_relay(tunnel.0, tunnel.1)?;
                 (stream, Some(relay))
             },

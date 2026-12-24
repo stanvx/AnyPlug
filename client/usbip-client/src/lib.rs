@@ -12,7 +12,7 @@ mod loopback_relay;
 pub mod reconnect;
 pub mod vhci;
 
-pub use client::{Client, ClientConfig};
+pub use client::{Client, ClientConfig, Security};
 pub use imported::{ImportStatus, ImportedDevice};
 pub use reconnect::{decide_reconnect, ReconnectConfig, ReconnectDecision, ReconnectState};
 pub use vhci::{AttachStream, DriverStatus, RemoteDevice, VhciBackend, VhciPort};

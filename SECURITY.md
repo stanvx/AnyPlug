@@ -36,29 +36,34 @@ PoC code in a public issue, even with a `security` tag.
 Paths below are current at time of writing; if a subsystem moves,
 the description takes precedence.
 
-### Cryptography (`shared/usbip-core/src/crypto.rs`)
+### Pairing and sessions (`shared/usbip-core/src/{secure,keyring,pairing_code,state}.rs`)
 
-The project ships its own X25519 field arithmetic and Montgomery
-ladder in pure Rust, alongside `ring`-backed AES-256-GCM and
-HKDF-SHA256. In scope:
+Sessions use the Noise protocol through the `snow` crate, with `ring` for
+AES-256-GCM; see [PROTOCOL.md](PROTOCOL.md#5-pairing-and-sessions-anyplug-extension)
+and [ADR 0007](docs/adr/0007-pairing.md). In scope:
 
-- Bugs in the hand-rolled X25519: constant-time violations,
-  incorrect clamping, field reduction errors, non-CT branches in
-  `sub` / `inv`.
-- Nonce reuse in `encrypt` / `encrypt_usbip_message`. Both pull
-  from `SystemRandom` today; a future move to counter-derived
-  nonces or shared RNG state is a finding.
-- AAD binding in `encrypt_usbip_message`: the 8-byte USB/IP header
-  is the associated data, so header-bit tampering must be
-  detected. A decrypt path that falls back to `Aad::empty()` is a
-  finding.
-- HKDF domain separation. `HKDF_INFO`
-  (`"anyplug-session-key-v1"`) is the only barrier
-  against cross-protocol key reuse. Changing it, or accepting
-  attacker-controlled `info`, is a finding.
-- `hex_encode` uses `unsafe { String::from_utf8_unchecked(...) }`.
-  A `from_hex` regression that emits non-ASCII bytes would be a
-  soundness bug.
+- An unpaired or revoked client that gets a device list or a device from a
+  server without `--allow-unpaired`.
+- A client that ends up on an unprotected connection at an address where it has
+  met a paired server, or that accepts a server it is not paired with there.
+- Testing a pairing code more often than the five attempts allow, or using one
+  twice or after it expired.
+- Key files, codes or the API token readable by other users, or printed in logs.
+  (The Home Assistant add-on shows pairing codes in its log on purpose.)
+- Records that are accepted out of order, twice or modified.
+
+Known limits: `snow` has not been formally audited. With `--plaintext`, and with
+unpaired servers, anybody on the path can read and take over the connection. A
+client falls back to an unprotected connection, with a warning, at an address
+where it has not met a paired server; `--encrypt` prevents that. A paired client
+may use every exported device. Anybody who can reach the port can use up the
+attempts of a pairing code.
+
+### REST API (`server/usbip-server/src/api.rs`, `api_access.rs`)
+
+In scope: any endpoint besides `/api/health` that works without the token, or
+for a web page of an origin that is not allowed, including through DNS
+rebinding. The API has no TLS, and the metrics port has no authentication.
 
 ### Protocol parsing (`shared/usbip-core/src/protocol.rs`, `shared/usbip-core/src/urb.rs`)
 
@@ -83,12 +88,6 @@ All wire structs are `#[repr(C, packed)]` and parsed with
 
 ### Transport (TCP)
 
-- No server-identity authentication today. A client that knows a
-  server's address and the AES-256-GCM session key can connect,
-  but cannot confirm it is talking to the expected server (no
-  pinned public key, no certificate). Known gap; in scope as a
-  threat-model / documentation finding.
-- Plaintext fallback when crypto is disabled is a known gap.
 - TCP framing: partial reads, partial writes, reordering. A
   48-byte URB header that arrives in two TCP segments must not be
   interpreted as two messages.
@@ -100,7 +99,7 @@ All wire structs are `#[repr(C, packed)]` and parsed with
   The client's `browse()` accepts the first `ServiceResolved`
   with no trust anchor.
 - The `version` TXT record is hard-coded to `"1.1.1"` in
-  `MdnsAdvertiser::start`. Not a security boundary, but a client
+  `MdnsAdvertiser::publish`. Not a security boundary, but a client
   branching on it for security decisions is a finding.
 - mDNS responses are not validated against any hostname or subnet
   allowlist. Relying on it for access control is not OK.
@@ -148,8 +147,7 @@ length, or free a buffer the JNI caller still holds.
 
 Any memory-safety issue in the Rust core is in scope. Pay
 particular attention to: the protocol parser (callers of
-`ref_from_prefix` may not be safe even though `zerocopy` is); the
-hand-rolled X25519 in `crypto.rs`; every `unsafe` block in the
+`ref_from_prefix` may not be safe even though `zerocopy` is); every `unsafe` block in the
 repo; and FFI boundaries (Windows service FFI, Android JNI, any
 future C library bindings).
 

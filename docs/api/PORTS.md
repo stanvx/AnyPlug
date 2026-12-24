@@ -23,7 +23,7 @@ imported device.
 
 **Address:** all IPv4 and IPv6 addresses by default. `--bind` selects one,
 `--bind-iface` an interface, `--tailscale` this machine's Tailscale address
-([TAILSCALE.md](../TAILSCALE.md)). The API port uses the same address.
+([TAILSCALE.md](../TAILSCALE.md)).
 
 **CLI flag:** `--port` / `-p`
 
@@ -50,6 +50,26 @@ by the web console, health checks, and automation scripts.
 
 **Who listens:** `usbip-server` binds this port only when `--api-port` is set.
 
+**Address:** 127.0.0.1. `--api-bind` selects another one. The API is plain HTTP,
+and its token controls the server, so put a TLS proxy in front of it or use a
+VPN before opening it to a network.
+
+**Authentication:** every endpoint except `GET /api/health` needs the token that
+`usbip-server token` prints, or that the environment variable
+`ANYPLUG_API_TOKEN` sets (at least 16 characters):
+
+- `Authorization: Bearer TOKEN`
+- WebSocket: the subprotocols `anyplug.events` and `anyplug.token.TOKEN`, since
+  browsers cannot set headers there. The server answers with `anyplug.events`.
+
+Never put it into a URL.
+
+| Status | Reason |
+|---|---|
+| 401 | no token, or a wrong one |
+| 403 | the request comes from a web page of another origin; allow it with `--api-allow-origin` |
+| 421 | the `Host` header is neither an IP address, `localhost`, nor this computer's name; allow it with `--api-allow-host` |
+
 **CLI flag:** `--api-port`
 
 ```
@@ -59,6 +79,7 @@ usbip-server --api-port 3241
 **Config key:** `api_port` in `server.toml` / `PUT /api/config`
 
 **Endpoints:**
+- `GET  /api/health` — `{"status":"ok"}`, without a token
 - `GET  /api/status` — server health and metrics
 - `GET  /api/devices` — list exportable USB devices
 - `GET  /api/config` — read server configuration
@@ -69,7 +90,7 @@ usbip-server --api-port 3241
 - `POST /api/scan/tailscale` — discover USB/IP servers in the tailnet
 - `WS   /api/events` — real-time event stream (latency, connect/disconnect)
 
-**Firewall:**
+**Firewall** (only with `--api-bind`):
 - Linux: `sudo ufw allow 3241/tcp`
 - Windows (Admin PowerShell):
   ```powershell
@@ -85,7 +106,9 @@ services. Lets clients discover servers without manual IP configuration.
 
 **Who listens:** `usbip-server` broadcasts via Avahi (Linux) or native mDNS
 (macOS / Windows) on this port. The server announces itself as
-`_usbip._tcp.local` with TXT records containing device info.
+`_usbip._tcp.local`. Everybody on the network can read this, so the TXT record of
+a server that needs pairing only says `pairing=required`. With `--allow-unpaired`
+it lists the devices.
 
 **Note:** mDNS is link-local — it does not cross VLANs, subnets, or
 enterprise Wi-Fi access points. For cross-subnet operation, connect by host name

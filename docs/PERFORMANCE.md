@@ -96,12 +96,29 @@ instead of 20, through keepalive and `TCP_USER_TIMEOUT`.
 
 ## Encryption
 
-Sealing one record costs 0.10 us for a 56-byte reply, 0.13 us for 560 bytes and
-1.7 us for 16 KiB (AES-256-GCM with AES-NI, one core of a 2.1 GHz Xeon, native
-code, 200,000 iterations). A record adds 20 bytes: 4 of length and 16 of tag.
-The client also relays between the tunnel and the kernel driver in user space,
-which we have not measured end to end. CPUs without AES instructions, such as
-the Raspberry Pi 4, are slower; we have no number.
+Paired sessions are encrypted. Then the client relays between the tunnel and the
+kernel driver in user space, on a processor that is asleep between two reports.
+
+One interrupt IN report through a real server and client, with a made-up device
+and a made-up kernel driver, over loopback, on one shared 4-core VM (release
+build, two runs, `cargo test --release -p usbip-server --test pairing --
+--ignored --nocapture`):
+
+| Session | p50 | p95 | p99 |
+|---|---|---|---|
+| unpaired, or paired with `--plaintext` | 145 us | 228 us | 290 us |
+| paired and encrypted | 260 us | 375 us | 450 us |
+
+So encryption costs about 115 us per report. The cryptography is 0.22 us of
+that (sealing and opening a 56-byte record), or 4.2 us for 16 KiB; the rest is
+waking up the relay. In the emulated VM suite, where everything is slower, the
+median input delay rose from 2.8 ms to 3.7 ms.
+
+Where the network already protects the traffic, `usbip-server --allow-plaintext`
+and `usbip-client connect --plaintext` avoid it: after the authenticated
+handshake the socket goes straight to the kernel. Anybody on the path can then
+read the traffic or take over the connection. CPUs without AES instructions,
+such as the Raspberry Pi 4, are slower; we have no number.
 
 ## On your network
 

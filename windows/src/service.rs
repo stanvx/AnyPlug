@@ -1,6 +1,7 @@
 //! Sharing devices as a Windows service.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
@@ -22,6 +23,13 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The entry point of a service cannot take arguments.
 static CONFIG: OnceLock<ServerConfig> = OnceLock::new();
+
+/// Keys of the service, which runs as LocalSystem. Only administrators can open
+/// that account's folders, unlike `%ProgramData%`.
+pub fn state_dir() -> anyhow::Result<PathBuf> {
+    let windows = std::env::var_os("SystemRoot").context("%SystemRoot% is not set")?;
+    Ok(PathBuf::from(windows).join(r"System32\config\systemprofile\AppData\Roaming\AnyPlug"))
+}
 
 /// Run under the service manager. Fails when started from a console.
 pub fn run(config: ServerConfig) -> anyhow::Result<()> {

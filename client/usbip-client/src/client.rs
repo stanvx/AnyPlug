@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! import_device()
-//!   ├─ TCP connect, optional encrypted tunnel        (connection.rs)
+//!   ├─ TCP connect, authentication if paired          (connection.rs)
 //!   ├─ OP_REQ_IMPORT -> OP_REP_IMPORT
 //!   ├─ hand the socket to the virtual USB driver     (vhci/)
 //!   └─ monitor task: watch the port, reconnect       (imported.rs)
@@ -13,12 +13,15 @@
 //! relays between the driver and the tunnel.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tracing::info;
 
 use usbip_core::address::ServerAddr;
 use usbip_core::error::UsbIpResult;
+use usbip_core::keyring::{Keyring, Peer};
+use usbip_core::pairing_code::PairingCode;
 use usbip_core::protocol::UsbIpDeviceEntry;
 use usbip_core::tailscale::{self, TailscaleServer};
 
@@ -28,6 +31,32 @@ use crate::discovery::MdnsBrowser;
 use crate::imported::{ImportedDevice, Monitor, Retry, Target};
 use crate::reconnect::ReconnectConfig;
 use crate::vhci::{detect_backend, VhciBackend};
+
+/// How a connection to a server is protected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Security {
+    /// Encrypted if paired with the server, and otherwise not at all. Once a
+    /// paired server was reached at an address, that address is always
+    /// encrypted.
+    #[default]
+    Auto,
+    /// Only paired servers, encrypted.
+    Encrypted,
+    /// Only paired servers, but the USB data is not encrypted. See
+    /// [`usbip_core::secure::Mode::Plain`] for the risks.
+    Plaintext,
+}
+
+impl Security {
+    /// From the `--encrypt` and `--plaintext` options.
+    pub fn from_flags(encrypt: bool, plaintext: bool) -> Self {
+        match (encrypt, plaintext) {
+            (true, _) => Self::Encrypted,
+            (false, true) => Self::Plaintext,
+            (false, false) => Self::Auto,
+        }
+    }
+}
 
 /// Client configuration.
 #[derive(Debug, Clone)]
@@ -42,9 +71,9 @@ pub struct ClientConfig {
     pub reconnect: ReconnectConfig,
     /// TCP nodelay.
     pub tcp_nodelay: bool,
-    /// Open an encrypted tunnel to the server. Only AnyPlug servers support
-    /// it. The server is not authenticated, see [`usbip_core::secure`].
-    pub encrypt: bool,
+    pub security: Security,
+    /// Where the keys are, by default [`usbip_core::state::default_path`].
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for ClientConfig {
@@ -55,7 +84,8 @@ impl Default for ClientConfig {
             auto_reconnect: true,
             reconnect: ReconnectConfig::default(),
             tcp_nodelay: true,
-            encrypt: false,
+            security: Security::Auto,
+            state_dir: None,
         }
     }
 }
@@ -78,11 +108,27 @@ impl Client {
         Ok(Self { config, vhci: Arc::new(Mutex::new(Some(vhci))) })
     }
 
-    /// The same client with encryption switched on or off.
-    pub fn with_encryption(&self, encrypt: bool) -> Self {
+    /// The same client with other requirements.
+    pub fn with_security(&self, security: Security) -> Self {
         let mut client = self.clone();
-        client.config.encrypt = encrypt;
+        client.config.security = security;
         client
+    }
+
+    /// Pair with a server that shows `code`. `own_name` is how this computer
+    /// is called in the server's list. Returns the server, which is remembered.
+    pub async fn pair(
+        &self,
+        addr: impl Into<ServerAddr>,
+        code: &PairingCode,
+        own_name: &str,
+    ) -> UsbIpResult<Peer> {
+        Connection::pair(&addr.into(), &self.config, code, own_name).await
+    }
+
+    /// Identity of this computer and the servers it is paired with.
+    pub fn keyring(&self) -> UsbIpResult<Keyring> {
+        Keyring::open(self.config.state_dir.as_deref())
     }
 
     /// Discover servers via mDNS.

@@ -192,7 +192,8 @@ export default function ConfigEditor() {
                   Encryption
                 </label>
                 <p className="text-xs text-[#6b6f83] mt-0.5">
-                  AES-256-GCM tunnel for USB/IP traffic
+                  Refuse every client that is not paired and encrypted, even if the server was
+                  started with a weaker option
                 </p>
               </div>
               <button
