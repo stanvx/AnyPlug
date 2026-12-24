@@ -131,6 +131,10 @@ Error: failed to open /dev/usbip-vudc: Permission denied
 
 **Fix:** `sudo usbip-client --connect 192.168.1.100:3240 --busid 1-1`
 
+### macOS -- "a macOS driver or another program uses this device"
+
+**Fix:** Run `usbip-server` as root. See [Why root](SETUP.md#why-root). If it already runs as root, close virtual machines and other programs that use the device, and replug it.
+
 ### Windows -- "access denied"
 
 For a shared device: another Windows driver uses it, and running as administrator does not help. See [Which devices can be shared](SETUP.md#which-devices-can-be-shared).

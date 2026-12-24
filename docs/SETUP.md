@@ -13,6 +13,8 @@ Complete setup instructions for the USB/IP passthrough system on Linux, Windows,
 - [Linux Client Setup (VHCI)](#linux-client-setup-vhci)
 - [Windows Server Setup](#windows-server-setup)
 - [Windows Client Setup](#windows-client-setup)
+- [macOS Server Setup](#macos-server-setup)
+- [macOS Client Setup](#macos-client-setup)
 - [Android Setup](#android-setup)
 - [Pairing](#pairing)
 - [Web console and REST API](#web-console-and-rest-api)
@@ -182,6 +184,91 @@ The port defaults to 3240. No administrator rights are needed. Closing the windo
 With an unpaired server the driver connects by itself, and no traffic passes through AnyPlug. With a paired one the driver connects to AnyPlug on this PC, which adds a little latency, and the driver's own tools show the device at `127.0.0.1` with a random bus ID.
 
 If AnyPlug is killed instead of closed, an unencrypted device stays connected. Connect it again in AnyPlug to take it over, or run `usbip detach --all` from usbip-win2.
+
+---
+
+## macOS Server Setup
+
+> The macOS server compiles, but has not been tested on a Mac yet. Please report what works.
+
+### Install
+
+There is no download for macOS yet. Install Rust and the Xcode command line tools (`xcode-select --install`), then:
+
+```bash
+cargo build --release -p usbip-server
+sudo install -d /usr/local/bin
+sudo install -m 755 target/release/usbip-server /usr/local/bin/
+sudo usbip-server --allow 046d:c261
+```
+
+### Why root
+
+Devices that macOS has a driver for, such as keyboards, mice, game controllers, disks and serial adapters, have to be taken away from that driver. macOS allows this to root, or to a program signed with the entitlement `com.apple.vm.device-access`, which Apple [intends for virtual machine apps in the Mac App Store](https://developer.apple.com/forums/thread/857175). A background service running as root is what Apple recommends for everybody else. Without root, only devices that no driver uses can be shared, and importing others fails with a hint saying so.
+
+While a device is imported:
+
+- It is gone from this Mac: all its interfaces are taken over together. Do not share your only keyboard or mouse.
+- Afterwards macOS resets it and starts its drivers again, which takes a moment. Its bus ID stays the same, its device number changes.
+- Eject disks before sharing them. macOS is not asked to unmount them.
+
+The built-in keyboard and trackpad of current MacBooks are not USB devices and are never listed.
+
+### Start at boot
+
+```bash
+sudo cp macos/io.github.stanvx.anyplug.server.plist /Library/LaunchDaemons/
+sudo chown root:wheel /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
+tail -f /var/log/anyplug-server.log
+```
+
+As it is, the server shares every device. To choose devices, add these lines after `<string>/usr/local/bin/usbip-server</string>` before the `bootstrap` command, once per device:
+
+```xml
+<string>--allow</string>
+<string>046d:c261</string>
+```
+
+To stop and remove it:
+
+```bash
+sudo launchctl bootout system/io.github.stanvx.anyplug.server
+sudo rm /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
+```
+
+If the macOS firewall is on, allow incoming connections for `usbip-server` in *System Settings > Network > Firewall*.
+
+### Known limits
+
+If the importing computer cancels one of several transfers waiting on the same endpoint, macOS cancels all of them. Drivers normally cancel all of them anyway.
+
+---
+
+## macOS Client Setup
+
+> Experimental. The client has never run on a Mac: it was only type-checked and tested in parts on Linux.
+
+Using remote devices on a Mac needs a build signed with an entitlement that Apple grants to individual developers. **A build you make yourself, or without it, cannot attach devices.** It says so when you try:
+
+```
+Not supported: this build of AnyPlug cannot attach devices. macOS allows that only to programs
+signed with the entitlement com.apple.developer.usb.host-controller-interface, ...
+```
+
+Listing and discovering devices, and [sharing the devices of the Mac](#macos-server-setup), work without it.
+
+Not supported in any build: audio devices, webcams and others with isochronous transfers. Disks that offer only UAS will not work either. Resetting a device from macOS does not reset the remote device.
+
+### Signing a build (maintainers)
+
+1. Join the Apple Developer Program.
+2. Request the entitlement. It is not in the developer portal. [Apple's instructions](https://developer.apple.com/forums/thread/802495) are to file a report in [Feedback Assistant](https://feedbackassistant.apple.com): platform *macOS*, title `Request for Entitlement - com.apple.developer.usb.host-controller-interface`, problem area *USB*, type *Other Bug*. Describe the planned use, with your team ID, an overview of the product, and links to its web page.
+3. Register the App ID `io.github.stanvx.anyplug.client`, and create a Developer ID provisioning profile for it that includes the entitlement.
+4. On a Mac, run `macos/package-client.sh TEAM_ID "Developer ID Application: ..." path/to/profile`, then notarize `target/AnyPlugClient.app`.
+5. Run `target/AnyPlugClient.app/Contents/MacOS/usbip-client connect <server> <busid>`.
+
+To try the client before Apple answers, use a **spare** Mac with [system integrity protection turned off](https://developer.apple.com/documentation/security/disabling-and-enabling-system-integrity-protection), and run it as root. Other projects report that this works. Turn the protection on again afterwards.
 
 ---
 

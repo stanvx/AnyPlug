@@ -200,7 +200,7 @@ Android TV is the same APK with a different UI module. The `tv/` module provides
 
 The client crate abstracts the platform VHCI surface behind a single trait so
 the rest of the client logic (TCP connect, URB dispatch, reconnection) is
-identical across Linux, Windows, and (eventually) macOS DriverKit.
+identical across Linux, Windows, and macOS.
 
 - `vhci::VhciBackend` (`client/usbip-client/src/vhci/mod.rs`) is `pub` and
   re-exported at the crate root as `usbip_client::VhciBackend`. It exposes
@@ -228,9 +228,18 @@ identical across Linux, Windows, and (eventually) macOS DriverKit.
   backend selection, mock backend observation (`MockVhciBackend::recorded_urbs()`),
   and lifecycle behaviour.
 
-This is the precondition for ADR-004 (macOS DriverKit VHCI): the macOS
-backend is a third `impl VhciBackend`, slotted in without touching
-client-level code.
+### macOS
+
+The macOS backend is a third `impl VhciBackend`. There is no driver to hand
+the connection to: Apple's `IOUSBHostControllerInterface` lets our process play
+a USB host controller, so USB/IP is spoken in user space (see ADR-004).
+
+| File in `client/usbip-client/src/vhci/` | Purpose | Tested on Linux |
+|---|---|---|
+| `vhci_macos_ci.rs` | Message formats of the controller interface | Yes |
+| `vhci_macos_engine.rs` | Transfer queues to `CMD_SUBMIT`/`CMD_UNLINK` and back; no I/O | Yes |
+| `vhci_macos_session.rs` | Threads that write commands and read replies | Yes |
+| `vhci_macos.rs` | Calls into the framework | Type-checked only |
 
 ## Configuration File
 

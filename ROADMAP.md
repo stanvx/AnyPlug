@@ -152,10 +152,10 @@ not just the original reference hardware. Delivered per PRD #1.
 - [x] TCP buffer auto-tuning guide
 - [x] Profiling benchmarks published with CI perf gate
 
-## Milestone 12: Platform Expansion ✅
+## Milestone 12: Platform Expansion
 
-- [x] macOS server (I/O Kit USB enumeration)
-- [x] macOS client (DriverKit / IOUSBHostFamily VHCI equivalent) — ADR written, implementation deferred to post-v1.0
+- [ ] macOS server (libusb; compiles, untested on a Mac)
+- [ ] macOS client (`IOUSBHostControllerInterface`, ADR-004) — written, needs an entitlement from Apple and testing on a Mac
 - [x] Multi-arch Docker container (AMD64, ARM64, ARMv7)
 - [x] Full web-based management UI (React/Next.js SPA)
 - [x] REST API with WebSocket real-time events
