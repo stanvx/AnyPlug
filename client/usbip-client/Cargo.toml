@@ -27,5 +27,16 @@ dirs = "6"
 [target.'cfg(windows)'.dependencies]
 winapi = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+# Without this feature, debug builds stop at methods whose signedness differs
+# from the bindings: https://github.com/madsmtm/objc2/issues/754
+objc2 = { version = "0.6", features = ["relax-sign-encoding"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFNumber", "CFBase"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSError", "NSString"] }
+objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "libc", "usb"] }
+objc2-io-usb-host = "0.3"
+
 [dev-dependencies]
 tempfile = "3"

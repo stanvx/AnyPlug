@@ -41,6 +41,8 @@ pub(super) mod kind {
 }
 
 pub(super) const TYPE_MASK: u32 = 0x3F;
+pub(super) const STATUS_SHIFT: u32 = 8;
+pub(super) const STATUS_MASK: u32 = 0xF << STATUS_SHIFT;
 pub(super) const NO_RESPONSE: u32 = 1 << 14;
 pub(super) const VALID: u32 = 1 << 15;
 pub(super) const LENGTH_MASK: u32 = 0x0FFF_FFFF;
@@ -68,6 +70,12 @@ impl Message {
     /// Target of a device or endpoint command.
     pub fn target(&self) -> (u8, u8) {
         (self.data0 as u8, (self.data0 >> 8) as u8)
+    }
+
+    /// The answer to this command.
+    pub fn response(&self, status: Status) -> Self {
+        let control = self.control & !STATUS_MASK | (status as u32) << STATUS_SHIFT;
+        Self { control: control | NO_RESPONSE | VALID, ..*self }
     }
 
     /// The transfer this message asks for, or `None` if the kernel has not
@@ -168,7 +176,7 @@ impl Status {
 }
 
 /// `IOUSBHostCIDeviceSpeed`. macOS counts full speed before low speed.
-pub(super) fn device_speed(speed: u32) -> u32 {
+pub(super) const fn device_speed(speed: u32) -> u32 {
     const LOW: u32 = UsbSpeed::Low as u32;
     const HIGH: u32 = UsbSpeed::High as u32;
     const SUPER: u32 = UsbSpeed::Super as u32;
@@ -249,6 +257,16 @@ pub(super) fn descriptors_length(head: [u8; 4]) -> usize {
     }
 }
 
+/// The USB frame, of one millisecond, at `elapsed` ticks after the controller
+/// started, and the tick at which it began. `numer` / `denom` is the duration
+/// of a tick in nanoseconds.
+pub(super) fn frame_at(elapsed: u64, numer: u32, denom: u32) -> (u64, u64) {
+    const FRAME_NS: u128 = 1_000_000;
+    let (numer, denom) = (u128::from(numer), u128::from(denom));
+    let frame = u128::from(elapsed) * numer / denom / FRAME_NS;
+    (frame as u64, (frame * FRAME_NS * denom).div_ceil(numer) as u64)
+}
+
 /// Whether a transfer is small enough for USB/IP.
 pub(super) fn fits(length: u32) -> bool {
     length as usize <= MAX_TRANSFER_SIZE
@@ -284,6 +302,8 @@ mod tests {
     #[test]
     fn targets_are_decoded() {
         assert_eq!(message(kind::ENDPOINT_RESET, 0x8105, 0).target(), (5, 0x81));
+        let refused = message(kind::ENDPOINT_RESET, 5, 9).response(Status::Offline);
+        assert_eq!((refused.control, refused.data0, refused.data1), (0xC22D, 5, 9));
         assert_eq!(doorbell_target(0x0007_8105), (5, 0x81));
     }
 
@@ -332,6 +352,15 @@ mod tests {
     fn descriptor_lengths() {
         assert_eq!(descriptors_length([7, 5, 0x81, 3]), 7);
         assert_eq!(descriptors_length([9, 2, 0x02, 0x01]), 0x102);
+    }
+
+    #[test]
+    fn frames_last_a_millisecond() {
+        assert_eq!(frame_at(2_999_999, 1, 1), (2, 2_000_000));
+        // Apple silicon: 24 ticks per microsecond.
+        assert_eq!(frame_at(24_000 * 7 + 5, 125, 3), (7, 24_000 * 7));
+        // Months of uptime do not overflow.
+        assert_eq!(frame_at(1 << 50, 125, 3).0, (1 << 50) / 24_000);
     }
 
     #[test]

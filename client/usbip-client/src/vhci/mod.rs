@@ -1,9 +1,9 @@
 //! Virtual USB host controller drivers.
 //!
-//! Both drivers we care about, `vhci_hcd` on Linux and usbip-win2 on Windows,
-//! speak USB/IP in the kernel: they take over a connected socket and exchange
-//! URBs with the server themselves. A [`VhciBackend`] therefore only attaches
-//! streams to ports, and never sees a URB.
+//! The drivers of Linux, `vhci_hcd`, and Windows, usbip-win2, speak USB/IP in
+//! the kernel: they take over a connected socket and exchange URBs with the
+//! server themselves. A [`VhciBackend`] therefore only attaches streams to
+//! ports. On macOS the backend itself plays the driver, in this process.
 //!
 //! The Windows driver goes further and connects to the server by itself, given
 //! its address. [`VhciBackend::connects_itself`] tells the two kinds apart.
@@ -12,7 +12,7 @@
 //! |----------------|--------------------------------------------------|
 //! | Linux, Android | `vhci_hcd` through sysfs, needs root             |
 //! | Windows        | usbip-win2, a separate installation              |
-//! | macOS          | No driver exists                                 |
+//! | macOS          | Needs an entitlement from Apple, untested        |
 
 use std::net::TcpStream;
 
@@ -124,7 +124,9 @@ pub(crate) fn detect_backend() -> UsbIpResult<Box<dyn VhciBackend>> {
     return Ok(Box::new(vhci_linux::LinuxVhciBackend::detect()?));
     #[cfg(windows)]
     return vhci_windows::detect();
-    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+    #[cfg(target_os = "macos")]
+    return Ok(Box::new(vhci_macos::MacVhci::detect()?));
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
     Err(usbip_core::ErrorKind::NotSupported(
         "importing devices needs a virtual USB host controller, which this platform lacks".into(),
     )
