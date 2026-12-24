@@ -1,6 +1,5 @@
 //! The operation phase of a client connection: listing and importing devices.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -8,6 +7,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use zerocopy::{FromBytes, IntoBytes};
 
+use usbip_core::address::ServerAddr;
 use usbip_core::error::{ErrorCategory, ErrorKind, UsbIpError, UsbIpResult};
 use usbip_core::net::configure_tcp;
 use usbip_core::protocol::{
@@ -36,9 +36,9 @@ pub(crate) enum Connection {
 }
 
 impl Connection {
-    pub(crate) async fn open(addr: SocketAddr, config: &ClientConfig) -> UsbIpResult<Self> {
+    pub(crate) async fn open(addr: &ServerAddr, config: &ClientConfig) -> UsbIpResult<Self> {
         with_timeout(async {
-            let mut stream = TcpStream::connect(addr).await?;
+            let mut stream = addr.connect().await?;
             configure_tcp(&stream, config.tcp_nodelay)?;
             if !config.encrypt {
                 return Ok(Self::Plain(stream));

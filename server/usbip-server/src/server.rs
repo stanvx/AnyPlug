@@ -9,7 +9,7 @@
 //!   └─ hotplug task: ends sessions of detached devices, refreshes mDNS
 //! ```
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use tracing::{debug, info, info_span, warn, Instrument};
 use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
 
+use usbip_core::address::listen;
 use usbip_core::error::{ErrorKind, UsbErrorCode, UsbIpError, UsbIpResult};
 use usbip_core::net::{clear_low_latency, configure_tcp};
 use usbip_core::protocol::{
@@ -55,6 +56,7 @@ const CLASS_MASS_STORAGE: u8 = 0x08;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// IP address or host name. `::` means every address, IPv4 included.
     pub bind_address: String,
     pub port: u16,
     /// VID:PID pairs that may be listed and imported. Empty allows all.
@@ -75,7 +77,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            bind_address: "0.0.0.0".into(),
+            bind_address: "::".into(),
             port: 3240,
             allowed_vid_pid: Vec::new(),
             require_confirmation: true,
@@ -137,9 +139,8 @@ impl Server {
     /// Run the USB/IP server together with the REST API on `api_port`.
     pub async fn run_with_api(&self, api_port: u16) -> UsbIpResult<()> {
         let listener = self.bind().await?;
-        let api_addr = format!("{}:{}", self.config.bind_address, api_port);
-        let api_listener = TcpListener::bind(&api_addr).await?;
-        info!("REST API listening on {api_addr}");
+        let api_listener = listen(&self.config.bind_address, api_port).await?;
+        info!("REST API listening on {}", api_listener.local_addr()?);
         let router = api::build_router(Arc::new(self.app_state(api_port)));
         let api = tokio::spawn(async move {
             if let Err(e) = axum::serve(api_listener, router).await {
@@ -152,8 +153,7 @@ impl Server {
     }
 
     async fn bind(&self) -> UsbIpResult<TcpListener> {
-        let addr = format!("{}:{}", self.config.bind_address, self.config.port);
-        Ok(TcpListener::bind(&addr).await?)
+        listen(&self.config.bind_address, self.config.port).await
     }
 
     /// Stop accepting clients, end all sessions and give the devices back.
@@ -202,7 +202,8 @@ impl Server {
         loop {
             tokio::select! {
                 accepted = listener.accept(), if clients.len() < MAX_CONNECTIONS => match accepted {
-                    Ok((stream, peer)) => match self.start_connection(stream, peer) {
+                    // IPv4 clients of a dual-stack socket look like ::ffff:192.0.2.1.
+                    Ok((stream, peer)) => match self.start_connection(stream, canonical(peer)) {
                         Ok(done) => {
                             clients.spawn(async {
                                 let _ = done.await;
@@ -502,6 +503,14 @@ impl Connection {
         })
         .await
         .unwrap_or_else(|e| Err((STATUS_ST_DEV_ERR, e)))
+    }
+}
+
+fn canonical(peer: SocketAddr) -> SocketAddr {
+    match peer.ip().to_canonical() {
+        // An IPv6 address also has a scope that must be kept.
+        IpAddr::V6(_) => peer,
+        v4 => SocketAddr::new(v4, peer.port()),
     }
 }
 

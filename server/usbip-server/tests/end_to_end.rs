@@ -165,6 +165,19 @@ async fn plain_import_uses_one_connection_and_detaches() {
 }
 
 #[tokio::test]
+async fn import_by_host_name() {
+    let dev = device("1-1");
+    let server = TestServer::with_devices(std::slice::from_ref(&dev)).await;
+    let kernel = Arc::new(FakeKernel::default());
+    let client = client(&kernel, ClientConfig::default());
+    let name = usbip_core::address::ServerAddr::new("localhost", server.addr.port());
+
+    let imported = within(client.import_device(name, "1-1")).await.unwrap();
+    exchange(&kernel, &dev).await;
+    within(imported.detach()).await;
+}
+
+#[tokio::test]
 async fn encrypted_round_trip() {
     let dev = device("1-1");
     let config = ServerConfig { encryption_enabled: true, ..ServerConfig::default() };
@@ -244,7 +257,8 @@ async fn daemon_manages_devices_and_detaches_on_shutdown() {
     let kernel = Arc::new(FakeKernel::default());
     let dir = tempfile::tempdir().unwrap();
     let socket_path = dir.path().join("daemon.sock");
-    let configured = ConnectionConfig { server: server.addr, busid: "1-1".into(), encrypt: false };
+    let configured =
+        ConnectionConfig { server: server.addr.into(), busid: "1-1".into(), encrypt: false };
     let config = DaemonConfig { socket_path: socket_path.clone(), connections: vec![configured] };
     let daemon = DaemonManager::with_client(config, client(&kernel, ClientConfig::default()));
     let running = tokio::spawn(async move { daemon.run().await });
@@ -255,7 +269,7 @@ async fn daemon_manages_devices_and_detaches_on_shutdown() {
         async move { within(send_daemon_command(&path, &command)).await.unwrap() }
     };
     let connect = |busid: &str| DaemonCommand::Connect {
-        server: server.addr,
+        server: server.addr.into(),
         busid: busid.into(),
         encrypt: true,
     };

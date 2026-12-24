@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use usbip_core::error::*;
 use usbip_core::protocol::UsbIpDeviceEntry;
+use usbip_core::tailscale::is_tailscale_address;
 
 use crate::api::{DiscoveredServer, MdnsBrowser};
 
@@ -42,7 +43,9 @@ impl MdnsAdvertiser {
             Ok(ip) if !ip.is_unspecified() => Some(ip),
             _ => get_local_ip(),
         }
-        .filter(|ip| !ip.is_loopback())
+        // mDNS does not cross a tailnet, and the local network has no use for
+        // an address in one.
+        .filter(|ip| !ip.is_loopback() && !is_tailscale_address(*ip))
         .ok_or_else(|| ErrorKind::NotSupported("no address other hosts can reach".into()))?;
         let daemon = ServiceDaemon::new()
             .map_err(|e| ErrorKind::NotSupported(format!("mDNS init failed: {e}")))?;

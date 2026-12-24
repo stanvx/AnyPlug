@@ -1,12 +1,12 @@
 //! One import: a server connection attached to a virtual USB port.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::{spawn_blocking, JoinHandle};
 use tracing::{info, warn};
 
+use usbip_core::address::ServerAddr;
 use usbip_core::error::{UsbIpError, UsbIpResult};
 use usbip_core::protocol::UsbIpDeviceEntry;
 
@@ -31,7 +31,7 @@ impl Attachment {
     /// Cancel safe: if the future is dropped the device is detached again.
     pub(crate) async fn create(
         vhci: Arc<dyn VhciBackend>,
-        addr: SocketAddr,
+        addr: &ServerAddr,
         busid: &str,
         config: &ClientConfig,
     ) -> UsbIpResult<(UsbIpDeviceEntry, Self)> {

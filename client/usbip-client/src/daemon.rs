@@ -19,7 +19,6 @@
 //! shutdown command detach all devices before the daemon exits.
 
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +31,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
+use usbip_core::address::ServerAddr;
 use usbip_core::error::*;
 
 use crate::client::{Client, ClientConfig};
@@ -53,8 +53,8 @@ pub struct DaemonConfig {
 /// A single auto-connect target.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ConnectionConfig {
-    /// Server address (host:port).
-    pub server: SocketAddr,
+    /// Server, as `host`, `host:port` or `[ipv6]:port`.
+    pub server: ServerAddr,
     /// USB bus ID to import.
     pub busid: String,
     /// Use an encrypted tunnel (AnyPlug servers only).
@@ -126,7 +126,7 @@ impl DaemonConfig {
 pub enum DaemonCommand {
     /// Connect to a server and import a device.
     Connect {
-        server: SocketAddr,
+        server: ServerAddr,
         busid: String,
         #[serde(default)]
         encrypt: bool,
@@ -162,7 +162,7 @@ impl DaemonResponse {
 /// Status of a single connection managed by the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionStatus {
-    pub server: SocketAddr,
+    pub server: ServerAddr,
     pub busid: String,
     /// "connected", "connecting", "disconnected" or "error: ...".
     pub state: String,
@@ -199,7 +199,7 @@ impl Shared {
             return Ok(false);
         }
         let client = self.client.with_encryption(config.encrypt);
-        let monitor = client.maintain_device(config.server, &config.busid).await?;
+        let monitor = client.maintain_device(config.server.clone(), &config.busid).await?;
         info!("Managing {} from {}", config.busid, config.server);
         connections.push(ManagedConnection { config, monitor });
         Ok(true)
@@ -409,7 +409,7 @@ async fn handle_command(cmd: DaemonCommand, shared: &Shared) -> DaemonResponse {
 /// Start managing a device and report how the first attempt went. If it fails
 /// the device is not managed.
 async fn connect(config: ConnectionConfig, shared: &Shared) -> DaemonResponse {
-    let (server, busid) = (config.server, config.busid.clone());
+    let (server, busid) = (config.server.clone(), config.busid.clone());
     match shared.add(config).await {
         Ok(true) => {},
         Ok(false) => return DaemonResponse::ok(format!("already managing {busid} from {server}")),
@@ -447,7 +447,7 @@ fn connection_status(connection: &ManagedConnection) -> ConnectionStatus {
         ImportStatus::Stopped(None) => ("disconnected".to_string(), None),
     };
     ConnectionStatus {
-        server: connection.config.server,
+        server: connection.config.server.clone(),
         busid: connection.config.busid.clone(),
         state,
         error,

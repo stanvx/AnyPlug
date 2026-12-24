@@ -1,6 +1,5 @@
 //! Keeps a device imported: watches the attachment and reconnects.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +9,7 @@ use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{error, info, warn};
 
+use usbip_core::address::ServerAddr;
 use usbip_core::error::{ErrorKind, UsbIpError, UsbIpResult};
 use usbip_core::protocol::UsbIpDeviceEntry;
 
@@ -88,7 +88,7 @@ pub(crate) enum Retry {
 pub(crate) struct Target {
     pub vhci: Arc<dyn VhciBackend>,
     pub config: ClientConfig,
-    pub addr: SocketAddr,
+    pub addr: ServerAddr,
     pub busid: String,
     pub retry: Retry,
 }
@@ -174,7 +174,7 @@ async fn keep_imported(
                 status.send_replace(ImportStatus::Connecting);
                 let attempt = Attachment::create(
                     target.vhci.clone(),
-                    target.addr,
+                    &target.addr,
                     &target.busid,
                     &target.config,
                 );

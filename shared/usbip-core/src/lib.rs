@@ -13,12 +13,14 @@
 //! header fields use `U16BE` / `U32BE`, while USB descriptor
 //! payloads use native `u16` / `u32` (which is LE on all our targets).
 
+pub mod address;
 pub mod descriptor;
 pub mod error;
 pub mod net;
 pub mod pool;
 pub mod protocol;
 pub mod secure;
+pub mod tailscale;
 pub mod urb;
 pub mod wire;
 

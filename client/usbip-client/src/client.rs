@@ -17,8 +17,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tracing::info;
 
+use usbip_core::address::ServerAddr;
 use usbip_core::error::UsbIpResult;
 use usbip_core::protocol::UsbIpDeviceEntry;
+use usbip_core::tailscale::{self, TailscaleServer};
 
 use crate::attachment::Attachment;
 use crate::connection::Connection;
@@ -89,12 +91,18 @@ impl Client {
         browser.browse()
     }
 
+    /// Find servers among the online peers of the local Tailscale client that
+    /// listen on `port`.
+    pub async fn discover_tailscale(&self, port: u16) -> UsbIpResult<Vec<TailscaleServer>> {
+        tailscale::discover(port).await
+    }
+
     /// Connect to a server and list its devices.
     pub async fn list_remote_devices(
         &self,
-        addr: SocketAddr,
+        addr: impl Into<ServerAddr>,
     ) -> UsbIpResult<Vec<UsbIpDeviceEntry>> {
-        Connection::open(addr, &self.config).await?.list_devices().await
+        Connection::open(&addr.into(), &self.config).await?.list_devices().await
     }
 
     /// Import a device and attach it to the local system.
@@ -104,12 +112,13 @@ impl Client {
     /// backoff until a permanent error or the retry limit.
     pub async fn import_device(
         &self,
-        addr: SocketAddr,
+        addr: impl Into<ServerAddr>,
         busid: &str,
     ) -> UsbIpResult<ImportedDevice> {
+        let addr = addr.into();
         let vhci = self.backend().await?;
         let (entry, attachment) =
-            Attachment::create(vhci.clone(), addr, busid, &self.config).await?;
+            Attachment::create(vhci.clone(), &addr, busid, &self.config).await?;
         info!("imported {:04x}:{:04x} ({busid}) from {addr}", entry.vid(), entry.pid());
         let retry = if self.config.auto_reconnect { Retry::Transient } else { Retry::Never };
         let monitor = Monitor::spawn(self.target(vhci, addr, busid, retry), Some(attachment));
@@ -121,17 +130,17 @@ impl Client {
     #[cfg(unix)]
     pub(crate) async fn maintain_device(
         &self,
-        addr: SocketAddr,
+        addr: impl Into<ServerAddr>,
         busid: &str,
     ) -> UsbIpResult<Monitor> {
         let vhci = self.backend().await?;
-        Ok(Monitor::spawn(self.target(vhci, addr, busid, Retry::Always), None))
+        Ok(Monitor::spawn(self.target(vhci, addr.into(), busid, Retry::Always), None))
     }
 
     fn target(
         &self,
         vhci: Arc<dyn VhciBackend>,
-        addr: SocketAddr,
+        addr: ServerAddr,
         busid: &str,
         retry: Retry,
     ) -> Target {
