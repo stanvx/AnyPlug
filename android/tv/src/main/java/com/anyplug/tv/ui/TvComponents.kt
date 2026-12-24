@@ -288,12 +288,14 @@ fun TvStatusCard(
 // ── Manual Connection Input ────────────────────────────────────────────
 
 /**
- * Two-field form for manual server connection on TV.
+ * Two-field form for manual server connection on TV. Without a bus ID, it
+ * asks the server for its devices.
  * Text fields are enlarged for TV remote text entry.
  */
 @Composable
 fun TvConnectionInput(
     onConnect: (host: String, busId: String) -> Unit,
+    onListDevices: (address: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var hostPort by remember { mutableStateOf("") }
@@ -325,7 +327,7 @@ fun TvConnectionInput(
             OutlinedTextField(
                 value = busId,
                 onValueChange = { busId = it },
-                label = { Text("Bus ID", style = MaterialTheme.typography.bodyLarge) },
+                label = { Text("Bus ID (optional)", style = MaterialTheme.typography.bodyLarge) },
                 placeholder = { Text("1-1") },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyLarge,
@@ -344,10 +346,14 @@ fun TvConnectionInput(
                 horizontalArrangement = Arrangement.End,
             ) {
                 TvButton(
-                    label = "Connect",
+                    label = if (busId.isBlank()) "Show devices" else "Connect",
                     onClick = {
-                        if (hostPort.isNotBlank() && busId.isNotBlank()) {
-                            onConnect(hostPort, busId)
+                        if (hostPort.isNotBlank()) {
+                            if (busId.isBlank()) {
+                                onListDevices(hostPort)
+                            } else {
+                                onConnect(hostPort, busId.trim())
+                            }
                         }
                     },
                     modifier = Modifier.widthIn(min = 180.dp),

@@ -10,7 +10,15 @@ data class DiscoveredServer(
     val devices: List<RemoteDevice>,
     /** It only shows its devices to paired computers. */
     val requiresPairing: Boolean = false,
-)
+) {
+    /** As the user would type it. */
+    val address: String
+        get() = when {
+            port == 3240 -> host
+            ':' in host -> "[$host]:$port"
+            else -> "$host:$port"
+        }
+}
 
 data class RemoteDevice(
     val name: String,

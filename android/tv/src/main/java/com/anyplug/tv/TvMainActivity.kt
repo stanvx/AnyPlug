@@ -33,6 +33,8 @@ import com.anyplug.client.ClientSupport
 import com.anyplug.findDevice
 import com.anyplug.model.DiscoveredServer
 import com.anyplug.model.LocalUsbDevice
+import com.anyplug.pairing.PairingActions
+import com.anyplug.pairing.PairingState
 import com.anyplug.modeText
 import com.anyplug.parseHostPort
 import com.anyplug.registerReceiverSafely
@@ -68,6 +70,15 @@ class TvMainActivity : ComponentActivity() {
 
     // Whether this device can use remote USB devices. Assume not until known.
     private val clientSupport = mutableStateOf(ClientSupport.SHARE_ONLY)
+
+    // Who may use the shared device, and which servers we know
+    private val pairingState = mutableStateOf(PairingState())
+    private val pairingActions = PairingActions.of({ service }) { name ->
+        Toast.makeText(this, "Paired with $name", Toast.LENGTH_LONG).show()
+    }
+
+    // A server whose devices were asked for, to pick one
+    private val serverToPickFrom = mutableStateOf<DiscoveredServer?>(null)
 
     // Triggers recomposition when the service binds/unbinds
     private val serviceConnected = mutableStateOf(false)
@@ -255,6 +266,10 @@ class TvMainActivity : ComponentActivity() {
             }
         }
 
+        LaunchedEffect(connected, service) {
+            service?.pairing?.state?.collect { pairingState.value = it }
+        }
+
         TvLeanbackScreen(
             onStartServer = { deviceName ->
                 val device = devices.find { it.name == deviceName }
@@ -272,6 +287,14 @@ class TvMainActivity : ComponentActivity() {
                 }
             },
             onStopService = { service?.stop() },
+            onListDevices = { address ->
+                val (h, p) = parseHostPort(address)
+                service?.listDevices(h, p) { serverToPickFrom.value = DiscoveredServer(h, p, it) }
+            },
+            serverToPickFrom = serverToPickFrom.value,
+            onPickerDismissed = { serverToPickFrom.value = null },
+            pairing = pairingState.value,
+            pairingActions = pairingActions,
             onConnectToServer = { host, busId ->
                 val (h, p) = parseHostPort(host)
                 service?.startClient(h, p, busId)
