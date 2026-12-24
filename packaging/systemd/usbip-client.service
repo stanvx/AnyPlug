@@ -1,0 +1,53 @@
+# Keeps the devices in /etc/usbip-client/config.toml connected.
+# packaging/install.sh installs it.
+#
+# Pair with a server first: sudo usbip-client pair SERVER
+# Root and this service use the same keys, in /var/lib/anyplug.
+
+[Unit]
+Description=AnyPlug client: uses USB devices of other computers
+Documentation=https://github.com/stanvx/AnyPlug
+After=network-online.target systemd-modules-load.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# "+": loading the module needs more than the service may do itself.
+ExecStartPre=-+/sbin/modprobe vhci-hcd
+ExecStart=/usr/local/bin/usbip-client daemon
+Restart=on-failure
+RestartSec=5
+# Devices are detached first.
+TimeoutStopSec=20
+
+# The identity key and the paired servers. They survive updates.
+StateDirectory=anyplug
+StateDirectoryMode=0700
+Environment=ANYPLUG_STATE_DIR=/var/lib/anyplug
+# The socket for "usbip-client daemon-ctl"
+RuntimeDirectory=usbip-client
+
+# root may attach devices through files in /sys, which is all the client needs,
+# so it runs without any capability. Do not add ProtectKernelTunables: it makes
+# /sys read-only.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

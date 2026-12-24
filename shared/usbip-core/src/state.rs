@@ -32,11 +32,7 @@ pub fn default_path() -> UsbIpResult<PathBuf> {
     #[cfg(not(windows))]
     let base = {
         if is_root() {
-            return Ok(PathBuf::from(if cfg!(target_os = "macos") {
-                "/Library/Application Support/AnyPlug"
-            } else {
-                "/var/lib/anyplug"
-            }));
+            return Ok(PathBuf::from(SYSTEM_PATH));
         }
         variable("XDG_CONFIG_HOME").or_else(|| variable("HOME").map(|home| home.join(".config")))
     };
@@ -45,6 +41,27 @@ pub fn default_path() -> UsbIpResult<PathBuf> {
             format!("no directory for the keys of this computer; set {STATE_DIR_VARIABLE}");
         ErrorKind::Io(io::Error::new(io::ErrorKind::NotFound, message)).into()
     })
+}
+
+/// Keys of root, and so of services.
+#[cfg(target_os = "macos")]
+const SYSTEM_PATH: &str = "/Library/Application Support/AnyPlug";
+#[cfg(all(unix, not(target_os = "macos")))]
+const SYSTEM_PATH: &str = "/var/lib/anyplug";
+
+/// Whether commands without `sudo` use other keys than those of root, and there
+/// are some. This is the most common reason for "not paired" after pairing.
+pub fn root_has_other_keys() -> bool {
+    #[cfg(unix)]
+    return uses_own_keys() && Path::new(SYSTEM_PATH).exists();
+    #[cfg(not(unix))]
+    false
+}
+
+/// Whether [`default_path`] is a folder of this user, who is not root.
+#[cfg(unix)]
+pub fn uses_own_keys() -> bool {
+    variable(STATE_DIR_VARIABLE).is_none() && !is_root()
 }
 
 fn variable(name: &str) -> Option<PathBuf> {

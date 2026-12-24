@@ -82,7 +82,7 @@ pub enum UsbErrorCode {
 /// Each variant maps to a canonical [`ErrorCategory`] via [`ErrorKind::category`].
 #[derive(thiserror::Error, Debug)]
 pub enum ErrorKind {
-    #[error("I/O error: {0}")]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 
     #[error("USB error: {0}")]

@@ -469,7 +469,14 @@ pub async fn send_daemon_command(
     socket_path: &Path,
     cmd: &DaemonCommand,
 ) -> UsbIpResult<DaemonResponse> {
-    let mut stream = UnixStream::connect(socket_path).await.map_err(ErrorKind::Io)?;
+    let mut stream = UnixStream::connect(socket_path).await.map_err(|e| {
+        let hint = match e.kind() {
+            std::io::ErrorKind::PermissionDenied => "use sudo",
+            _ => "start it with: sudo systemctl start usbip-client",
+        };
+        let message = format!("cannot reach the client service ({e}); {hint}");
+        ErrorKind::Io(std::io::Error::new(e.kind(), message))
+    })?;
 
     let cmd_json = serde_json::to_string(cmd)
         .map_err(|e| ErrorKind::Serialization(format!("serialization error: {}", e)))?;

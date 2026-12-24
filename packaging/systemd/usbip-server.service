@@ -1,0 +1,52 @@
+# Shares the USB devices of this computer. packaging/install.sh installs it.
+#
+# Pair clients with: sudo usbip-server pair
+# Root and this service use the same keys, in /var/lib/anyplug.
+
+[Unit]
+Description=AnyPlug server: shares USB devices over the network
+Documentation=https://github.com/stanvx/AnyPlug
+After=network-online.target tailscaled.service
+Wants=network-online.target
+# Keep trying, for example until Tailscale is connected.
+StartLimitIntervalSec=0
+
+[Service]
+# Options such as --allow, see /etc/anyplug/server.env
+EnvironmentFile=-/etc/anyplug/server.env
+ExecStart=/usr/local/bin/usbip-server $ANYPLUG_SERVER_OPTIONS
+Restart=always
+RestartSec=5
+# Sessions get a few seconds to give their devices back.
+TimeoutStopSec=20
+
+# The identity key and the paired clients. They survive updates.
+StateDirectory=anyplug
+StateDirectoryMode=0700
+Environment=ANYPLUG_STATE_DIR=/var/lib/anyplug
+
+# root owns the device files in /dev/bus/usb, which is all the server needs, so
+# it runs without any capability.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

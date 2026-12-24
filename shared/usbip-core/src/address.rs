@@ -86,12 +86,26 @@ impl ServerAddr {
                 Some(Ok(Err(e))) => error = Some(error.unwrap_or(e)),
                 Some(Err(e)) => error = Some(io::Error::other(e)),
                 None => {
-                    return Err(error
-                        .unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into())
-                        .into())
+                    let error = error.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into());
+                    return Err(self.explain(error).into());
                 },
             }
         }
+    }
+}
+
+impl ServerAddr {
+    fn explain(&self, e: io::Error) -> io::Error {
+        let hint = match e.kind() {
+            io::ErrorKind::ConnectionRefused => {
+                ". The computer is on, but AnyPlug does not share devices there on this port"
+            },
+            io::ErrorKind::HostUnreachable | io::ErrorKind::TimedOut => {
+                ". Is the computer on, and in the same network?"
+            },
+            _ => "",
+        };
+        io::Error::new(e.kind(), format!("cannot connect to {self}: {e}{hint}"))
     }
 }
 
@@ -180,14 +194,22 @@ pub async fn listen(bind: &str, port: u16) -> UsbIpResult<TcpListener> {
     if host.parse() == Ok(IpAddr::V6(Ipv6Addr::UNSPECIFIED)) {
         return match listen_dual_stack(port) {
             Ok(listener) => Ok(listener),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(e.into()),
-            Err(_) => Ok(TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(cannot_listen(host, port, e)),
+            Err(_) => TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+                .await
+                .map_err(|e| cannot_listen(host, port, e)),
         };
     }
-    TcpListener::bind((host, port)).await.map_err(|e| {
-        let message = format!("cannot listen on {}: {e}", ServerAddr::new(host, port));
-        io::Error::new(e.kind(), message).into()
-    })
+    TcpListener::bind((host, port)).await.map_err(|e| cannot_listen(host, port, e))
+}
+
+fn cannot_listen(host: &str, port: u16, e: io::Error) -> UsbIpError {
+    let message = if e.kind() == io::ErrorKind::AddrInUse {
+        format!("port {port} is in use. Perhaps AnyPlug already runs here, such as its service")
+    } else {
+        format!("cannot listen on {}: {e}", ServerAddr::new(host, port))
+    };
+    io::Error::new(e.kind(), message).into()
 }
 
 fn listen_dual_stack(port: u16) -> io::Result<TcpListener> {

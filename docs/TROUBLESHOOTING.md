@@ -1,309 +1,155 @@
-# AnyPlug -- Troubleshooting Guide
+# Troubleshooting
 
-Diagnostic procedures and solutions for common USB/IP passthrough issues.
+Go through these in order. On Linux and macOS use `sudo` for every command:
+pairings belong to the user who made them, and the services run as root.
 
-> Start at **[Quick Diagnostic Flow](#quick-diagnostic-flow)** if something isn't working.
+1. **Does the server see the device?** `sudo usbip-server list` (Windows:
+   `anyplug devices`). If not: [the server lists no devices](#the-server-lists-no-devices).
+2. **Does the client reach the server?** `sudo usbip-client list SERVER`
+   (Windows: `anyplug list SERVER`). If not:
+   [no connection](#no-connection) or [pairing](#pairing).
+3. **Does the device arrive?** `sudo usbip-client connect SERVER BUS-ID`
+   (Windows: `anyplug connect SERVER --busid BUS-ID`). If not:
+   [connecting fails](#connecting-fails).
+4. **It arrives, but does not work well?** [Lag, and devices that disappear](#lag-and-devices-that-disappear).
 
----
+Logs: [where they are](#logs).
 
-## Table of Contents
+## The server lists no devices
 
-- [Quick Diagnostic Flow](#quick-diagnostic-flow)
-- [Connection Issues](#connection-issues)
-- [Device Not Found](#device-not-found)
-- [Permission Errors](#permission-errors)
-- [VHCI Driver Problems](#vhci-driver-problems)
-- [Android Issues](#android-issues)
-- [Windows Issues](#windows-issues)
-- [mDNS Discovery Issues](#mdns-discovery-issues)
-- [Pairing and Encryption](#pairing-and-encryption)
-- [Logs and Debugging](#logs-and-debugging)
+- Plug the device in directly, without a hub, and look at `lsusb`. If it is
+  missing there too, the problem is the device, cable or port.
+- `cannot access the USB ports of this computer`: you are in a container or
+  virtual machine without USB. Containers need `/dev/bus/usb`, see
+  [DOCKER.md](DOCKER.md).
+- The service may be limited to certain devices, see `/etc/anyplug/server.env`.
+- **Windows** can share only devices with the WinUSB driver. `anyplug devices`
+  gives the reason for each one, see
+  [which devices can be shared](SETUP.md#which-devices-can-be-shared).
 
----
+## No connection
 
-## Quick Diagnostic Flow
+| Message | Meaning |
+|---|---|
+| `Connection refused` | The computer answers, but no server runs on it: `sudo systemctl status usbip-server` |
+| `no answer from ...`, `No route to host` | It is off, in another network, or a firewall drops the traffic |
+| `cannot look up ...` | The name is unknown. Use the IP address |
 
-```
-Device not working?
-
-  Can server see the device?
-  $ usbip-server list
-  No  -> Check USB connection, permissions
-
-  Can client reach server?
-  $ usbip-client --list <SERVER_IP>:3240
-  No  -> Firewall? Server running? Network?
-
-  Can client import the device?
-  $ usbip-client --connect <SERVER_IP>:3240 --busid <BUSID>
-  No  -> Check VHCI driver (modprobe usbip-vudc),
-          Windows driver signature / admin,
-          Android root / wake lock
-
-  Does device appear locally?
-  $ lsusb (Linux) | Device Manager (Win) | Settings (Android)
-  No  -> VHCI not installed / import succeeded but not attached
-
-  Device appears but doesn't work?
-  Check: speed match, URB timeouts, USB descriptor issues
-  -- see platform sections below
-```
-
----
-
-## Connection Issues
-
-### "Connection refused"
-
-```
-Error: connection refused (OS error 111)
-```
+Open the firewall of the server for TCP port 3240:
 
 ```bash
-ssh user@server "ps aux | grep usbip-server"
-nc -zv 192.168.1.100 3240
-sudo iptables -L -n | grep 3240
+sudo ufw allow 3240/tcp                                                     # Ubuntu
+sudo firewall-cmd --permanent --add-port=3240/tcp && sudo firewall-cmd --reload   # Fedora
 ```
-
-**Fixes:** Start server (`sudo systemctl start usbip-server`). Open firewall (`sudo ufw allow 3240/tcp`). Verify server isn't bound to `127.0.0.1`.
-
-### "Connection timed out"
-
-```bash
-traceroute 192.168.1.100
-nmap -p 3240 192.168.1.100  # Filtered vs closed
-```
-
-**Fixes:** Check intermediate firewalls, routing between subnets, Wi-Fi client isolation. Try wired Ethernet.
-
-### "Connection reset by peer"
-
-| Cause | Fix |
-|-------|-----|
-| Device already exported | Use different device or disconnect other clients |
-| Old AnyPlug version with `--encrypt` | Update it, its encryption is no longer accepted |
-| Protocol version mismatch | Ensure same binary version (`0x0111`) |
-| Server crashed mid-handshake | Restart server; check logs |
-
----
-
-## Device Not Found
-
-### Server shows no devices
-
-```
-$ usbip-server list
-Exportable USB devices: (empty)
-```
-
-```bash
-lsusb | grep <vendor>
-ls -la /dev/bus/usb/001/003   # check permissions
-```
-
-**Fixes:** Try different USB port (USB 2.0 for some devices). Apply udev rules ([SETUP.md](SETUP.md)). Run server as root/sudo. Windows: the device needs the WinUSB driver, see [SETUP.md](SETUP.md#which-devices-can-be-shared).
-
-### Client can list server, but import fails
-
-```
-Error: import rejected (status: 2 -- device busy)
-```
-
-**Fixes:** Another client has the device. Wait or disconnect. On Linux: check if `usbip-host` kernel module is using it. Check server logs: `journalctl -u usbip-server -n 50`.
-
----
-
-## Permission Errors
-
-### Linux -- "Cannot open device"
-
-```
-Error: NotSupported("libusb: couldn't open USB device: Permission denied")
-```
-
-**Fix:** `echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c261", MODE="0666"' | sudo tee /etc/udev/rules.d/99-usb-device.rules && sudo udevadm control --reload-rules && sudo udevadm trigger`
-
-### Linux -- VHCI permission denied
-
-```
-Error: failed to open /dev/usbip-vudc: Permission denied
-```
-
-**Fix:** `sudo usbip-client --connect 192.168.1.100:3240 --busid 1-1`
-
-### macOS -- "a macOS driver or another program uses this device"
-
-**Fix:** Run `usbip-server` as root. See [Why root](SETUP.md#why-root). If it already runs as root, close virtual machines and other programs that use the device, and replug it.
-
-### Windows -- "access denied"
-
-For a shared device: another Windows driver uses it, and running as administrator does not help. See [Which devices can be shared](SETUP.md#which-devices-can-be-shared).
-
-For the usbip-win2 driver: it normally accepts every user. Try as administrator; if that works, a security policy restricts it.
-
-### Windows -- Installing the service fails with error 5
-
-**Fix:** Right-click **Install Service** and choose *Run as administrator*.
-
----
-
-## VHCI Driver Problems
-
-### Linux -- Module not found
-
-```
-modprobe: FATAL: Module vhci-hcd not found
-```
-
-**Fixes:**
-1. Install kernel headers: `sudo apt install linux-headers-$(uname -r)`, then build module.
-2. Kernel lacks VHCI -- consider custom kernel or different distro.
-
-### Linux -- Import succeeds but no device appears
-
-```bash
-lsmod | grep usbip
-dmesg | grep usbip
-usbip-client status
-```
-
-**Fix:** Run the client as root, and check `cat /sys/devices/platform/vhci_hcd.0/status` for an attached port.
-
-### Windows -- driver missing or unsupported
-
-`anyplug.exe driver` tells what is wrong:
-
-- **Not installed or not running**: install [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) and restart Windows. Device Manager should show "USBip 3.X Emulated Host Controller" under *Universal Serial Bus controllers*, without a warning sign.
-- **Version not supported**: install version 0.9.8.1. Uninstall the old version first, and restart after both steps.
-- **Access denied**: see above.
-
-### Windows -- a device comes back after disconnecting
-
-The driver restores lost connections by itself, 30 seconds later at the earliest. AnyPlug cancels that, but cannot if it was killed. Run `usbip detach --all` from usbip-win2, or restart Windows.
-
----
-
-## Android Issues
-
-### Device not detected
-
-**Check:** `adb shell lsusb`. App shows "Local USB Devices"? Try different OTG cable. Check USB settings: "USB controlled by" -> "This device".
-
-### Foreground service stops
-
-Android may kill the service under memory pressure. Disable battery optimization: `Settings -> Apps -> AnyPlug -> Battery -> Unrestricted`.
-
-### "USB device not accessible" on Android 12+
-
-Grant USB permission when prompted, or `Settings -> Connected devices -> USB -> AnyPlug -> Grant`.
-
----
-
-## Windows Issues
-
-### A device cannot be shared
-
-Run `anyplug.exe devices`. It lists every connected USB device and why it cannot be shared, if so. See [Which devices can be shared](SETUP.md#which-devices-can-be-shared).
-
-### Firewall blocks the server
-
-In an elevated PowerShell:
 
 ```powershell
-New-NetFirewallRule -DisplayName "AnyPlug Server" -Direction Inbound -Protocol TCP -LocalPort 3240 -Profile Private -Action Allow
+# Windows, as administrator
+New-NetFirewallRule -DisplayName "AnyPlug" -Direction Inbound -Protocol TCP -LocalPort 3240 -Profile Private -Action Allow
 ```
 
-### The service does not stay running
+On guest Wi-Fi and in many public networks devices cannot reach each other at
+all. [Tailscale](TAILSCALE.md) helps there.
 
-See `%PROGRAMDATA%\AnyPlug\service.log`. A common reason is another program on port 3240, such as `usbipd-win`.
+**`discover` finds nothing**, but the address works: mDNS (UDP port 5353) is
+blocked, or a router is in between. Use the address.
 
----
+**`port 3240 is in use`** when starting a server: AnyPlug already runs as a
+service, or another USB/IP server does, such as `usbipd` or usbipd-win. For
+AnyPlug use the service, or stop it with `sudo systemctl stop usbip-server`.
 
-## mDNS Discovery Issues
+## Pairing
 
-### Server not discoverable
+**`the server only serves paired computers`**: run `sudo usbip-server pair` on
+the server and `sudo usbip-client pair SERVER CODE` on the client. If you did,
+one of the two commands ran without `sudo`, or the server is a container and
+needs `docker exec anyplug-server usbip-server pair`.
 
-```bash
-RUST_LOG=debug usbip-server 2>&1 | grep mdns                          # server registration
-RUST_LOG=debug usbip-client --discover 2>&1 | grep mdns               # client browse
-avahi-browse -a                                                        # Linux
-# Windows: dns-sd -B _usbip._tcp local
-```
+**`the pairing code is wrong`**, or **`the server is not waiting for a pairing`**:
+a code works once, for 5 minutes and five attempts. Get a new one, and leave
+`usbip-server pair` running until the client has used it.
 
-**Fixes:** Ensure Avahi is running (Linux). mDNS is link-local -- same subnet required. Enterprise Wi-Fi may block mDNS, use direct IP. Windows Firewall may block UDP 5353: `New-NetFirewallRule -DisplayName "mDNS" -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow`
+**`no running server uses ...`**: the command and the server use different keys.
+Run it as the user who runs the server and with the same `ANYPLUG_STATE_DIR`. For
+the Windows service: `anyplug pair --service` as administrator.
 
-### Slow device listing
+**`the server ... has an unknown key`**: it was installed anew, or is another
+computer at the same address. If that explains it, pair again. If not, somebody
+may be intercepting the connection.
 
-Client waits 2 seconds by default for mDNS responses. Increase timeout in `discovery.rs` (line 35: `Duration::from_secs(2)`) if servers respond slowly.
+**It was paired and is refused now**: the client was removed on the server
+(`sudo usbip-server clients` lists them), or the server is a container without a
+volume. Pair again.
 
----
+The `usbip` tool of Linux only says `Request Failed`. It cannot pair and needs a
+server with `--allow-unpaired`; so does the Android app.
 
-## Pairing and Encryption
+## Connecting fails
 
-### "the server only serves paired computers"
+**`the vhci-hcd kernel module is not loaded`**: on Ubuntu
+`sudo apt install linux-modules-extra-$(uname -r)`, then
+`sudo modprobe vhci-hcd`. If the module does not exist, the kernel was built
+without it; use another kernel or distribution.
 
-Run `usbip-server pair` on the server and `usbip-client pair HOST CODE` on the client, see [SETUP.md](SETUP.md#pairing). The kernel's `usbip` tool only reports `Request Failed`; it cannot pair and needs `usbip-server --allow-unpaired`.
+**`... is in use on the server`**: another client has the device, or another
+program on the server. `sudo usbip-client connect` keeps trying.
 
-### "pair" warns that no running server uses the folder
+**`the server does not share ...`**: the bus ID changed because the device is in
+another socket, or it is unplugged. List again.
 
-The server runs as another user, or in a container. Run `pair` as that user (`sudo usbip-server pair`), with the same `ANYPLUG_STATE_DIR`, or with `docker exec`. For the Windows service use `anyplug.exe pair --service` as administrator.
+**`the server could not open ...`**: the server does not run as root, or another
+program holds the device. Look at its log.
 
-### The code is refused
+**Windows client**: `anyplug driver` checks the usbip-win2 driver.
 
-A code works once, expires after 5 minutes (`--minutes` changes that) and is withdrawn after 5 wrong attempts. Get a new one.
+- Not installed or not running: install
+  [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) 0.9.8.1 and
+  restart Windows.
+- Version not supported: uninstall it, restart, install 0.9.8.1, restart.
+- A device comes back after disconnecting: the driver reconnects by itself if
+  AnyPlug was killed. Run `usbip detach --all` from usbip-win2.
 
-### Paired before, refused now
+**Windows server, `access denied`**: another driver uses the device; being
+administrator does not help. See
+[which devices can be shared](SETUP.md#which-devices-can-be-shared).
 
-The server has another identity, for example a container without a volume, or the client was removed with `usbip-server revoke`. Pair again. `usbip-server clients` and `usbip-client servers` show both sides. The client does not switch to an unprotected connection at an address where it has met a paired server; `usbip-client unpair NAME` makes it forget the server.
+**macOS server, `a macOS driver or another program uses this device`**: run the
+server as root. If it does, close virtual machines and replug the device.
 
----
+**macOS client, `this build of AnyPlug cannot attach devices`**: see
+[macOS client](SETUP.md#macos-client-setup).
 
-## Logs and Debugging
+## Lag, and devices that disappear
 
-### Enable verbose logging
+- `ping SERVER` shows the network's part. Use Ethernet or 5 GHz Wi-Fi. See
+  [PERFORMANCE.md](PERFORMANCE.md#on-your-network).
+- With Tailscale look at `sudo usbip-client discover --tailscale`: a relayed path
+  is slow, see [TAILSCALE.md](TAILSCALE.md#direct-or-relayed).
+- Each button acts twice in a game: Moonlight sends the controller as well, see
+  [MOONLIGHT.md](MOONLIGHT.md#the-controller-shows-up-twice).
+- Webcams and audio devices are not supported.
+- After an interruption `connect` and the client service reconnect by themselves.
 
-```bash
-RUST_LOG=debug usbip-server    # Levels: error, warn, info, debug, trace
-RUST_LOG=trace usbip-server    # URB dumps
-```
+## Android
 
-### Log file locations
+- The phone does not see the device: it needs USB host support and an OTG
+  adapter. Allow the access when Android asks.
+- Sharing stops after a while: set *Settings > Apps > AnyPlug > Battery* to
+  unrestricted.
+- Using remote devices needs root and a kernel with `vhci-hcd`.
 
-| Platform | Location |
-|----------|----------|
-| Linux (systemd) | `journalctl -u usbip-server -f` |
-| Linux (manual) | stderr/stdout |
-| Windows (service) | `%PROGRAMDATA%\AnyPlug\service.log`, for the current run |
-| Windows (command line) | stderr; set `$env:RUST_LOG="debug"` for verbose |
-| Android | `adb logcat -s AnyPlug` |
+## Logs
 
-### Common log patterns
+| | |
+|---|---|
+| Linux service | `journalctl -u usbip-server` or `-u usbip-client` |
+| macOS service | `/var/log/anyplug-server.log` |
+| Windows service | `%PROGRAMDATA%\AnyPlug\service.log`, for the current run |
+| Android | `adb logcat --pid=$(adb shell pidof com.anyplug)` while the app runs |
+| Started by hand | on the screen |
 
-```
-INFO  usbip_server: Device 046d:c261 exported on bus 1-1
-INFO  usbip_server::server: Client connected: 192.168.1.50:54321
-TRACE usbip_server::usb: URB seqnum=42 devid=1 ep=0x81 dir=IN len=64
-INFO  usbip_server::server: Client disconnected: 192.168.1.50:54321
-WARN  usbip_server::server: Import rejected -- device 046d:c261 already exported
-```
+`RUST_LOG=debug` in front of a command shows more:
+`sudo RUST_LOG=debug usbip-client connect SERVER BUS-ID`. For the Linux service
+add `RUST_LOG=debug` to `/etc/anyplug/server.env` and restart it.
 
-### Analyzing URB traffic
-
-With `RUST_LOG=trace`, each URB is logged -- verify control transfers and interrupt IN traffic:
-
-```
-TRACE usbip_server::usb: URB seqnum=1024 ep=0x01 dir=OUT flags=0x0000 len=8 data=[...]
-TRACE usbip_server::usb: URB seqnum=1025 ep=0x81 dir=IN flags=0x0200 actual=64 data=[...]
-```
-
----
-
-## Known Issues
-
-| Issue | Status | Workaround |
-|-------|--------|------------|
-| Force feedback not working on non-rooted Android | By design (no kernel VHCI) | Use rooted device or Linux client |
-| usbip-win2 requires a restart after installing or removing it | Known limitation of that driver | Restart Windows |
-| mDNS not working across VLANs | mDNS protocol limit | Use direct IP: `usbip-client --connect <IP>:3240` |
-| Encryption adds latency on Raspberry Pi | Expected (no HW AES) | `--plaintext` on a network that is protected otherwise, see [PERFORMANCE.md](PERFORMANCE.md#encryption) |
-| Some USB 3.0 ports give enumeration issues on certain devices | Known hardware quirk | Use USB 2.0 port |
+Please attach the log of both sides to
+[bug reports](https://github.com/stanvx/AnyPlug/issues).

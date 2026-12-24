@@ -8,11 +8,10 @@ an early-adopter build: useful, not production-hardened.
 
 ## Supported Versions
 
-Only the latest commit on `main` is supported. No tagged releases,
-no LTS branch, no backports. If a fix lands, it ships on `main`;
-pull a fresh build. When 1.0 ships, this section will need
-updating to define which versions receive security patches and for
-how long.
+Only the latest commit on `main` and the latest release are supported.
+There are no backports. **Releases up to v0.5.1 have no working access
+control:** anybody who can reach the port can use the devices. Use them only
+on networks where you trust everybody.
 
 ## Reporting a Vulnerability
 
@@ -32,9 +31,6 @@ if disclosed early), always prefer the private channel. Do not post
 PoC code in a public issue, even with a `security` tag.
 
 ## What Is In Scope
-
-Paths below are current at time of writing; if a subsystem moves,
-the description takes precedence.
 
 ### Pairing and sessions (`shared/usbip-core/src/{secure,keyring,pairing_code,state}.rs`)
 
@@ -65,42 +61,18 @@ In scope: any endpoint besides `/api/health` that works without the token, or
 for a web page of an origin that is not allowed, including through DNS
 rebinding. The API has no TLS, and the metrics port has no authentication.
 
-### Protocol parsing (`shared/usbip-core/src/protocol.rs`, `shared/usbip-core/src/urb.rs`)
+### Protocol parsing (`shared/usbip-core`, `server/usbip-server/src/session.rs`, `android/core`)
 
-All wire structs are `#[repr(C, packed)]` and parsed with
-`zerocopy::FromBytes`. In scope:
-
-- Parsing `UsbIpCmdSubmit` / `UsbIpRetSubmit` from untrusted input
-  without checking `transfer_buffer_length` / `actual_length`
-  against the available payload — a huge declared length with a
-  tiny payload could cause OOB reads in callers.
-- `UsbIpCmdSubmit::is_control()` checks the raw 8-byte `setup`
-  field for non-zero. A URB with the high bit of `devid` / `ep`
-  set, or with both `URB_DIR_IN` and OUT direction bits set, is
-  malformed and should be rejected, not silently coerced.
-- `UsbIpMessage::as_cmd_submit` / `as_ret_submit` / `as_ret_unlink`
-  do not validate that the remaining payload matches the struct's
-  full size — a 4-byte tail after a 48-byte header would still
-  parse.
-- `UsbIpDeviceEntry::path_str` / `busid_str` use `unwrap_or("???")`
-  on `from_utf8`. Surfacing non-UTF-8 identifiers to a UI is a
-  low-severity finding.
-
-### Transport (TCP)
-
-- TCP framing: partial reads, partial writes, reordering. A
-  48-byte URB header that arrives in two TCP segments must not be
-  interpreted as two messages.
+Any input from the network that causes memory corruption, a panic that ends the
+server, memory use beyond the limits in
+[PROTOCOL.md, section 4](PROTOCOL.md#4-server-behaviour), data of one client or
+device reaching another, or messages that are taken apart at the wrong place.
 
 ### mDNS discovery (`server/usbip-server/src/discovery.rs`, `client/usbip-client/src/discovery.rs`)
 
 - mDNS is LAN-local and unauthenticated. A malicious host can
-  advertise a fake `_usbip._tcp.local.` and steer clients to it.
-  The client's `browse()` accepts the first `ServiceResolved`
-  with no trust anchor.
-- The `version` TXT record is hard-coded to `"1.1.1"` in
-  `MdnsAdvertiser::publish`. Not a security boundary, but a client
-  branching on it for security decisions is a finding.
+  advertise a fake `_usbip._tcp.local.`. Pairing, not discovery, decides
+  whom a client trusts.
 - mDNS responses are not validated against any hostname or subnet
   allowlist. Relying on it for access control is not OK.
 
@@ -121,35 +93,22 @@ The Android app uses the USB Host API, which requires per-device
 user consent at attach time. In scope: exported activities or
 providers that bypass the consent dialog; persisting or caching
 device permission grants in a way that survives an uninstall or
-profile change; calling `UsbManager.openDevice` from a
+profile change; and calling `UsbManager.openDevice` from a
 non-foreground context (e.g. a background service) without
-re-checking the permission; and JNI bridge paths that let a
-Java/Kotlin caller supply a `ByteBuffer` with attacker-controlled
-length, or free a buffer the JNI caller still holds.
+re-checking the permission. Known limit: the app cannot pair yet, so while
+it shares a device, everybody on the network can use it.
 
-### URB forwarding edge cases
+### Rust code
 
-- **URB smuggling:** a crafted `USBIP_CMD_SUBMIT` with
-  `transfer_buffer_length` different from the data actually sent
-  could cause the server to over-read (panic / OOB) or
-  under-read (stale buffer reuse) when forwarding to the local
-  USB stack.
-- **Partial-write handling:** a short `write` on the data
-  portion of an OUT URB could be misclassified as a full URB.
-- **Isochronous `number_of_packets`:** declared but per-packet
-  offsets/lengths are not validated against the actual payload —
-  a malformed isoc URB could overrun the host kernel buffer.
-- **Sequence number reuse:** URBs with the same `devid` and
-  `seqnum` from different clients could collide. Per-device model
-  makes this low-severity, but worth noting.
+Any memory-safety issue. The unsafe code is in `libusb_transfer.rs`, the drivers
+in `client/usbip-client/src/vhci/`, and a few calls into the operating system.
 
-### Cross-platform Rust core
+### Installation (`packaging/`, `installer/`, `homeassistant/`)
 
-Any memory-safety issue in the Rust core is in scope. Pay
-particular attention to: the protocol parser (callers of
-`ref_from_prefix` may not be safe even though `zerocopy` is); every `unsafe` block in the
-repo; and FFI boundaries (Windows service FFI, Android JNI, any
-future C library bindings).
+In scope: ways for a user without administrator rights to change what the
+services run, their settings or their keys, and downloads that are used without
+matching `SHA256SUMS`. The checksums come from the same release as the files, so
+they do not protect against a forged release. The programs are not signed.
 
 ## What Is Out of Scope
 
@@ -175,8 +134,7 @@ few days — the maintainer works on this in their own time.
 **Triage:** critical issues (RCE, auth bypass, crypto break) jump
 the queue. **Fix:** no guaranteed timeline — critical in days to
 a couple of weeks, medium waits for the next release cycle, low
-may sit indefinitely. **Pre-1.0 reality:** there are no patch
-releases; the fix lands on `main` and you rebuild. The fastest
+may sit indefinitely. The fastest
 path to a fix is a small, well-written patch alongside the report.
 
 ## Disclosure Policy

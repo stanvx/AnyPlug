@@ -1,115 +1,103 @@
-# AnyPlug -- Setup Guide
+# Setup
 
-Complete setup instructions for the USB/IP passthrough system on Linux, Windows, and Android.
+The computer with the device is the **server**, the one that uses it is the
+**client**. Install both sides, pair them once, connect.
 
-> **Protocol:** USB/IP v1.1.1 (`0x0111`) on TCP [port 3240](api/PORTS.md) (wire port)
-> **mDNS service type:** `_usbip._tcp.local.`
-
----
-
-## Table of Contents
-
-- [Linux Server Setup](#linux-server-setup)
-- [Linux Client Setup (VHCI)](#linux-client-setup-vhci)
-- [Windows Server Setup](#windows-server-setup)
-- [Windows Client Setup](#windows-client-setup)
-- [macOS Server Setup](#macos-server-setup)
-- [macOS Client Setup](#macos-client-setup)
-- [Android Setup](#android-setup)
+- [Linux](#linux)
+- [Windows server](#windows-server-setup) and [client](#windows-client-setup)
+- [macOS server](#macos-server-setup) and [client](#macos-client-setup)
+- [Android](#android)
 - [Pairing](#pairing)
+- [Finding servers](#finding-servers)
 - [Web console and REST API](#web-console-and-rest-api)
-- [mDNS Discovery](#mdns-discovery)
-- [Verification](#verification)
+- [Containers](DOCKER.md)
+
+Releases up to v0.5.1 lack most of what is described here. Until there is a
+newer one, [build AnyPlug yourself](BUILDING.md).
 
 ---
 
-## Linux Server Setup
+## Linux
 
-### Prerequisites
-
-```bash
-sudo apt install libusb-1.0-0-dev pkg-config
-# Rust: https://rustup.rs/ (if building from source)
-```
-
-### Install
+Works with systemd distributions on x86_64, arm64 and armv7, including Raspberry
+Pi OS and RetroPie. Lakka and LibreELEC are supported too, but untested: there
+everything goes to `/storage`, and commands are `/storage/anyplug/usbip-server`
+and so on, without `sudo`.
 
 ```bash
-# Pre-built binary
-wget https://github.com/stanvx/anyplug/releases/latest/download/usbip-server-x86_64-linux.tar.gz
-tar xzf usbip-server-x86_64-linux.tar.gz
-sudo cp usbip-server /usr/local/bin/
+# From a release (later than v0.5.1)
+curl -fsSL https://raw.githubusercontent.com/stanvx/AnyPlug/main/packaging/install.sh | sudo sh -s -- server
 
-# Or build from source
-cd ~/anyplug && cargo build --release -p usbip-server
-sudo cp target/release/usbip-server /usr/local/bin/
+# From your own build, in the source folder
+sudo packaging/install.sh server --from target/release
 ```
 
-### Run
+Instead of `server` it can be `client` or `both`. The script checks downloads
+against `SHA256SUMS`, installs to `/usr/local/bin`, and sets up a systemd service
+that starts at boot. Options:
+
+| Option | |
+|---|---|
+| `--allow 046d:c261` | Share only this device; repeatable |
+| `--tailscale` | Share only within your tailnet, see [TAILSCALE.md](TAILSCALE.md) |
+| `--no-service` | Only install the programs |
+| `--version v0.6.0` | A certain release |
+
+**Update:** run it again. **Remove:** `sudo packaging/install.sh uninstall`, or
+`curl ... | sudo sh -s -- uninstall`. Both keep the keys, the paired computers
+and the settings; `uninstall --purge` removes them.
+
+A firewall on the server has to let TCP port 3240 in, for example
+`sudo ufw allow 3240/tcp`, and UDP port 5353 for [discovery](#finding-servers).
+
+### Server
 
 ```bash
-# Export all USB devices
-sudo usbip-server
-
-# Export specific devices only (recommended)
-sudo usbip-server --allow 046d:c261 --allow 046d:c262
-
-# Custom port
-sudo usbip-server --port 3250
-
-# Allow a client to use the devices, see Pairing
-sudo usbip-server pair
-
-# List exportable devices without starting server
-usbip-server list
+sudo usbip-server list       # the devices, with bus ID and VID:PID
+sudo usbip-server pair       # let another computer in, see Pairing
+journalctl -u usbip-server   # the log
 ```
 
-### udev Rules
+Without `--allow` it shares every USB device, also the keyboard. A device
+disappears from the server while a client uses it. The options of the service are
+in `/etc/anyplug/server.env`; `usbip-server --help` lists them. After a change:
+`sudo systemctl restart usbip-server`.
 
-In `/etc/udev/rules.d/99-usbip.rules`:
-```
-SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c261", MODE="0666"
-```
-Then `sudo udevadm control --reload-rules && sudo udevadm trigger`.
+Without the service, `sudo usbip-server --allow 046d:c261` shares until Ctrl+C.
+It needs root because the device files in `/dev/bus/usb` belong to root. The
+service has no other rights than to these files.
 
-### systemd Service
+### Client
 
-In `/etc/systemd/system/usbip-server.service`:
-```ini
-[Unit]
-Description=AnyPlug Server
-After=network.target
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/usbip-server --allow 046d:c261 --allow 046d:c262
-Restart=on-failure
-RestartSec=5
-[Install]
-WantedBy=multi-user.target
+```bash
+sudo usbip-client pair 192.168.1.20                  # asks for the code
+sudo usbip-client list 192.168.1.20
+sudo usbip-client connect 192.168.1.20 1-2
 ```
-Then `sudo systemctl daemon-reload && sudo systemctl enable --now usbip-server`.
+
+`connect` keeps the device until Ctrl+C and reconnects after an interruption.
+Always use `sudo`: only root may attach devices, and pairings belong to the user
+who made them.
+
+It needs the kernel module `vhci-hcd`; `sudo modprobe vhci-hcd` tells whether you
+have it. On Ubuntu it is in the package `linux-modules-extra-$(uname -r)`.
+
+To connect a device at every start, add it to `/etc/usbip-client/config.toml`:
+
+```toml
+[[connections]]
+server = "192.168.1.20"
+busid = "1-2"
+```
+
+Then `sudo systemctl restart usbip-client`. The bus ID belongs to the USB socket
+of the server, not to the device. The running service can be controlled with
+`sudo usbip-client daemon-ctl status`, `daemon-ctl connect SERVER BUS-ID` and
+`daemon-ctl disconnect BUS-ID`; these changes last until it restarts.
 
 ---
 
-## Linux Client Setup (VHCI)
-
-### Full passthrough (kernel VHCI)
-
-```bash
-sudo modprobe vhci-hcd
-echo "vhci-hcd" | sudo tee -a /etc/modules
-sudo usbip-client pair 192.168.1.100   # once, see Pairing
-sudo usbip-client connect 192.168.1.100:3240 1-1
-lsusb && dmesg | tail -20  # verify
-```
-
-### Auto-discovery via mDNS
-
-```bash
-usbip-client --discover
-```
-
----
+> AnyPlug for Windows compiles and its parts are tested, but nobody has confirmed it on a real PC yet.
 
 ## Windows Server Setup
 
@@ -117,7 +105,9 @@ Sharing devices needs no driver from AnyPlug, but each shared device must use th
 
 ### Install
 
-Download `anyplug-x86_64-windows.zip` from the [releases page](https://github.com/stanvx/anyplug/releases) and unpack it, or build the installer yourself, see [BUILDING.md](BUILDING.md).
+Run `anyplug-x86_64-windows-setup.exe` from the [releases page](https://github.com/stanvx/AnyPlug/releases) (later than v0.5.1), or unpack `anyplug-x86_64-windows.zip`. Windows warns that the publisher is unknown, because the files are not signed. To build them yourself see [BUILDING.md](BUILDING.md#windows).
+
+The commands below are for the folder of `anyplug.exe`, by default `C:\Program Files\AnyPlug`.
 
 ### Which devices can be shared
 
@@ -193,14 +183,18 @@ If AnyPlug is killed instead of closed, an unencrypted device stays connected. C
 
 ### Install
 
-There is no download for macOS yet. Install Rust and the Xcode command line tools (`xcode-select --install`), then:
-
 ```bash
+# From a release (later than v0.5.1)
+curl -fsSL https://raw.githubusercontent.com/stanvx/AnyPlug/main/packaging/install.sh | sudo sh -s -- server
+
+# Or from your own build; needs Rust and "xcode-select --install"
 cargo build --release -p usbip-server
-sudo install -d /usr/local/bin
-sudo install -m 755 target/release/usbip-server /usr/local/bin/
-sudo usbip-server --allow 046d:c261
+sudo packaging/install.sh server --from target/release
 ```
+
+It installs `/usr/local/bin/usbip-server` and starts it now and at every boot. Add `--allow 046d:c261` to share only some devices, or `--no-service` and start it yourself with `sudo usbip-server`. Run it again to update; `uninstall` removes it and keeps the keys. The log is `/var/log/anyplug-server.log`.
+
+`sudo usbip-server pair` lets another computer in, see [Pairing](#pairing).
 
 ### Why root
 
@@ -214,28 +208,7 @@ While a device is imported:
 
 The built-in keyboard and trackpad of current MacBooks are not USB devices and are never listed.
 
-### Start at boot
-
-```bash
-sudo cp macos/io.github.stanvx.anyplug.server.plist /Library/LaunchDaemons/
-sudo chown root:wheel /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
-sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
-tail -f /var/log/anyplug-server.log
-```
-
-As it is, the server shares every device. To choose devices, add these lines after `<string>/usr/local/bin/usbip-server</string>` before the `bootstrap` command, once per device:
-
-```xml
-<string>--allow</string>
-<string>046d:c261</string>
-```
-
-To stop and remove it:
-
-```bash
-sudo launchctl bootout system/io.github.stanvx.anyplug.server
-sudo rm /Library/LaunchDaemons/io.github.stanvx.anyplug.server.plist
-```
+### Firewall
 
 If the macOS firewall is on, allow incoming connections for `usbip-server` in *System Settings > Network > Firewall*.
 
@@ -272,165 +245,106 @@ To try the client before Apple answers, use a **spare** Mac with [system integri
 
 ---
 
-## Android Setup
+## Android
 
-### Prerequisites
+Android 9 or newer, Android TV 8 or newer. Get `anyplug-app-release.apk` or
+`anyplug-tv-release.apk` from the
+[releases page](https://github.com/stanvx/AnyPlug/releases) (called
+`app-release.apk` and `tv-release.apk` up to v0.5.1) and open it, or
+`adb install` it. There is no store listing. For TVs see
+[ANDROID-TV.md](ANDROID-TV.md).
 
-- Android 11+ (API 30+)
-- USB OTG cable (server mode)
-- USB Host support
-- **Root and a kernel with `vhci-hcd`** to use remote devices. Sharing needs neither.
+- **Sharing** a device plugged into the phone (USB OTG) needs no root.
+- **Using** a remote device needs root and a kernel with `vhci-hcd`, which few
+  devices have. Android offers no other way.
 
-### Install
-
-```bash
-wget https://github.com/stanvx/anyplug/releases/latest/download/anyplug-app-release.apk
-adb install anyplug-app-release.apk
-
-# TV APK
-wget https://github.com/stanvx/anyplug/releases/latest/download/anyplug-tv-release.apk
-adb install anyplug-tv-release.apk
-```
-
-### Run as Server
-
-1. Connect USB device via OTG.
-2. Open the app, tap **Server** tab, tap **"Share"** next to the device.
-3. A foreground service starts with a persistent notification.
-
-### Run as Client
-
-1. Open the app, tap **Client** tab.
-2. Select a discovered server or enter a manual address.
-3. Tap **"Connect"** next to the device.
-
-This needs root and a kernel with `vhci-hcd`, and is experimental. Other devices can share only.
+The app cannot pair yet. As a client it needs a server with `--allow-unpaired`,
+and as a server it lets everybody on the network use the device. Use it only in
+a network where you trust everybody.
 
 ---
 
 ## Pairing
 
-Whoever can import a keyboard can read what is typed on it, and whoever can import a drive can write to it. A server therefore serves only computers that were paired with it once.
+Whoever can use a keyboard over the network can read what is typed on it, and
+whoever can use a drive can write to it. So a server lets only computers in that
+were paired with it once.
 
-On the server, as the user who runs it:
-
-```bash
-sudo usbip-server pair
-# Pairing code: 7K2M-Q9XD-4HVT
-```
-
-On the client, within 5 minutes:
+On the server `sudo usbip-server pair` shows a code. Enter it on the client
+within 5 minutes:
 
 ```bash
-sudo usbip-client pair 192.168.1.100 7K2M-Q9XD-4HVT
+sudo usbip-client pair 192.168.1.20 7K2M-Q9XD-4HVT
 ```
 
-Pair as the user who will connect; `connect` needs root on Linux. On Windows use "Pair" in the window, or `anyplug.exe pair` and `anyplug.exe pair-with HOST CODE`. In a container use `docker exec anyplug-server usbip-server pair`.
+A code works once, and only for five attempts.
 
 | | Server | Client |
 |---|---|---|
-| Show paired computers | `usbip-server clients` | `usbip-client servers` |
-| Remove one | `usbip-server revoke NAME` | `usbip-client unpair NAME` |
+| Linux | `sudo usbip-server pair` | `sudo usbip-client pair SERVER` |
+| Windows window | "Pair another computer" | list the server, enter the code, "Pair" |
+| Windows command line | `anyplug pair` | `anyplug pair-with SERVER CODE` |
+| Windows service | `anyplug pair --service`, as administrator | |
+| macOS | `sudo usbip-server pair` | `usbip-client pair SERVER` |
+| Container | `docker exec anyplug-server usbip-server pair` | |
+| Show paired computers | `sudo usbip-server clients` | `sudo usbip-client servers` |
+| Remove one | `sudo usbip-server revoke NAME` | `sudo usbip-client unpair NAME` |
 
-Revoking ends the client's running sessions within a second or so. The same rules apply to clients on the server itself: `localhost` is not trusted, since every program and user of the machine can use it.
+Revoking ends running sessions within a second or so. Clients on the server
+itself have to pair as well, since every program and user there can reach it.
 
-Paired connections are encrypted (AES-256-GCM). `--encrypt` on the client makes it fail instead of using an unpaired server.
+Paired connections are encrypted. `usbip-client connect --encrypt` fails instead
+of using a server that is not paired.
 
 ### Clients that cannot pair
 
-The kernel's `usbip` tool, the AnyPlug Android app and older versions cannot pair. For them:
-
-```bash
-sudo usbip-server --allow-unpaired
-```
-
-Then **everybody** who can reach the port can use the devices, without encryption. Combine it with `--allow`, `--bind` or `--tailscale` and a firewall. `--no-confirm` is the old name of this option.
+The `usbip` tool of Linux, the AnyPlug Android app and older versions cannot
+pair. For them the server needs `--allow-unpaired`. Then **everybody** who can
+reach the port can use the devices, without encryption. Combine it with `--allow`
+and a firewall, or with `--tailscale`.
 
 ### Without encryption on protected networks
 
-`usbip-server --allow-plaintext` lets a paired client use `usbip-client connect --plaintext`. Both sides are still authenticated at the start, but then the USB data is sent as it is, which saves the latency of the relay ([PERFORMANCE.md](PERFORMANCE.md#encryption)). Anybody on the path can read it, change it or take over the connection, so use it only within Tailscale or another protected network.
+`usbip-server --allow-plaintext` lets a paired client use
+`usbip-client connect --plaintext`. Both sides are authenticated at the start,
+but then the USB data is sent as it is, which saves
+[a little latency](PERFORMANCE.md#encryption). Anybody on the path can read it or
+take over the connection, so use it only within Tailscale or another protected
+network.
 
-### Files
+### Where the keys are
 
-The identity key and the paired computers are in `/var/lib/anyplug` (root on Linux), `/Library/Application Support/AnyPlug` (root on macOS), `~/.config/anyplug` (other users) or `%APPDATA%\anyplug` (Windows). `ANYPLUG_STATE_DIR` selects another folder. Only the owner can read them; whoever has a copy can pose as this computer.
+| | |
+|---|---|
+| Linux, root and the services | `/var/lib/anyplug` |
+| macOS, root and the service | `/Library/Application Support/AnyPlug` |
+| Other users on Linux and macOS | `~/.config/anyplug` |
+| Windows | `%APPDATA%\anyplug`; the service uses that of the system account |
+
+This is why `pair` has to run as the user who runs the server. The environment
+variable `ANYPLUG_STATE_DIR` selects another folder. Whoever has a copy of it can
+pose as this computer.
+
+---
+
+## Finding servers
+
+`usbip-client discover` (Windows: `anyplug discover`) lists servers in the local
+network. It uses mDNS, which does not cross routers and which some Wi-Fi networks
+block; the address of the server always works.
+`usbip-client discover --tailscale` lists those in your tailnet.
 
 ---
 
 ## Web console and REST API
 
-`usbip-server --api-port` starts the REST API on `127.0.0.1:3241`. Everything but `GET /api/health` needs the token that `usbip-server token` prints (run it as the user who runs the server; `--renew` replaces it). The web console asks for it and keeps it until the tab is closed. The server has to know the address the console is loaded from:
+`usbip-server --api-port` starts the REST API on `127.0.0.1:3241`. It needs the
+token that `sudo usbip-server token` prints. The web console in `web/` is not
+part of releases, see [BUILDING.md](BUILDING.md#web-console). The server has to
+know the address it is loaded from:
 
 ```bash
-usbip-server --api-port --api-allow-origin http://localhost:3000
+sudo usbip-server --api-port --api-allow-origin http://localhost:3000
 ```
 
 See [api/PORTS.md](api/PORTS.md) before opening the API to a network.
-
----
-
-## mDNS Discovery
-
-Server advertises on `_usbip._tcp.local.`.
-
-Linux: `sudo apt install avahi-daemon && sudo systemctl enable --now avahi-daemon` then `usbip-server` (auto-advertises). Windows: built-in mDNS -- no setup.
-
-### Verify
-
-```bash
-usbip-client --discover
-dig _usbip._tcp.local. SRV
-avahi-browse _usbip._tcp
-```
-
-Expected output:
-```
-Discovered USB/IP servers:
-  192.168.1.100:3240  -- devices: 046d:c261, 046d:c262 (example device)
-  192.168.1.101:3240  -- devices: 046d:c26b
-```
-
----
-
-## Verification
-
-### Server is running
-
-```bash
-ps aux | grep usbip-server
-sudo netstat -tlnp | grep 3240  # or: ss -tlnp | grep 3240
-journalctl -u usbip-server -f   # systemd logs
-```
-
-### Client can connect
-
-```bash
-usbip-client --list 192.168.1.100:3240
-# Expected:
-# Exportable USB devices on 192.168.1.100:3240:
-#   046d:c261  1-1  USB HID game controller
-```
-
-### Device is usable
-
-```bash
-lsusb | grep <vendor>
-evtest  # should show the device
-```
-
-### Log file locations
-
-| Platform | Path |
-|----------|------|
-| Linux (systemd) | `journalctl -u usbip-server` |
-| Linux (manual) | stderr/stdout; set `RUST_LOG=debug` for verbose |
-| Windows (service) | `%PROGRAMDATA%\AnyPlug\service.log`, for the current run |
-| Windows (command line) | stderr; set `$env:RUST_LOG="debug"` for verbose |
-| Android | `adb logcat -s AnyPlug` |
-
----
-
-## Next Steps
-
-- [Troubleshooting Guide](TROUBLESHOOTING.md)
-- [Performance Tuning](PERFORMANCE.md)
-- [Building from Source](BUILDING.md)

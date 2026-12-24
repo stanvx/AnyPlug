@@ -16,12 +16,10 @@ For design context, read [`ARCHITECTURE.md`](ARCHITECTURE.md) and
 - [Suggesting Features](#suggesting-features)
 - [Reporting Security Issues](#reporting-security-issues)
 - [Development Setup](#development-setup)
-- [Build and Test](#build-and-test)
 - [Coding Style](#coding-style)
-- [Test-Driven Development](#test-driven-development)
+- [Tests](#tests)
 - [Commit Messages and PRs](#commit-messages-and-prs)
 - [Areas We Especially Want Help With](#areas-we-especially-want-help-with)
-- [Good First Issues](#good-first-issues)
 - [Release Process](#release-process)
 
 ---
@@ -45,7 +43,7 @@ Open a GitHub issue with the `question` label. Search existing issues first.
 Include:
 - **OS and version**
 - **USB device**: VID:PID and description
-- **Server and client versions** (`--version` or commit SHA)
+- **Server and client versions** (release or commit)
 - **Exact reproduction steps**
 - **Log excerpt** with `RUST_LOG=debug` (focused excerpt, not full buffer)
 - **Expected vs. actual behaviour**
@@ -68,51 +66,22 @@ private reporting channel (GitHub Security Advisories). Crypto issues
 
 ## Development Setup
 
-A Cargo workspace with four Rust crates plus Android and Windows subprojects.
-Full prerequisites in [`docs/BUILDING.md`](docs/BUILDING.md); summary below.
-
-### Rust
+[docs/BUILDING.md](docs/BUILDING.md) explains how to build and test each part.
+Before opening a pull request:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo test --workspace --exclude anyplug
+cargo clippy --workspace --exclude anyplug --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
-Linux: `sudo apt install build-essential pkg-config libusb-1.0-0-dev libudev-dev clang libclang-dev llvm-dev cmake`
-Windows: Visual Studio 2022 Build Tools with C++ workload and Windows SDK.
+`windows/` builds only for Windows (`cargo clippy -p anyplug` there, or with
+`--target x86_64-pc-windows-gnu` on Linux). For `android/` run
+`./gradlew testDebugUnitTest lintDebug`.
 
-### Android (optional)
-
-```bash
-export ANDROID_HOME=$HOME/Android
-export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.2.9519653
-sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653"
-yes | sdkmanager --licenses
-rustup target add aarch64-linux-android
-```
-
-### Clone
-
-```bash
-git clone https://github.com/stanvx/anyplug.git
-cd anyplug
-```
-
-## Build and Test
-
-Minimal checks before opening a pull request:
-
-```bash
-cargo build --release
-cargo test --release
-cargo clippy --all-targets -- -D warnings
-```
-
-Android (`android/`): `./gradlew assembleDebug`
-Windows (`windows/`): `cargo build --release -p windows`
-
-If you change the wire format, add a round-trip test in `shared/usbip-core/src/protocol.rs`.
-The CI pipeline ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these checks
-on Linux, Windows, and Android — verify locally first.
+If you change the wire format, update [PROTOCOL.md](PROTOCOL.md) and
+`shared/usbip-core/tests/golden_vectors.rs`. If you change USB or connection
+handling, run `ci/run-e2e.sh`.
 
 ## Adding a USB Descriptor Fixture
 
@@ -162,27 +131,18 @@ Full schema at `shared/usbip-core/tests/fixtures/README.md`.
 - **Immutability by default** — return new data, don't mutate.
 - **Many small files** — 200-400 lines typical, 800 max.
 - **Explicit error handling** — no `unwrap()` in non-test code. Use `Result`
-  and `usbip_core::error::Error`; map foreign errors at the boundary.
+  and `usbip_core::error::UsbIpError`; map foreign errors at the boundary.
 - **Validate at boundaries** — treat network, USB, and filesystem input as hostile.
 - **Comments explain *why*,** not *what*.
 
 Run `cargo fmt` and `cargo clippy` before pushing. For Kotlin, follow the
 [Android Kotlin style guide](https://developer.android.com/kotlin/style-guide).
 
-## Test-Driven Development
+## Tests
 
-**80% minimum coverage.** Use inline `#[cfg(test)] mod tests` blocks in source
-files, not a separate `tests/` directory.
-
-Workflow:
-1. **RED**: Write the test first. It must fail meaningfully (not on `unimplemented!()`).
-2. Run `cargo test -p <crate>` and watch it fail.
-3. **GREEN**: Write the minimum code to pass.
-4. Run `cargo test --release` for the full workspace.
-5. **IMPROVE**: Refactor while keeping tests green.
-6. Verify coverage: `cargo llvm-cov` (cross-platform). Target 80%.
-
-Bug fixes must include a regression test that reproduces the bug.
+Write the test first where you can. Bug fixes need a test that fails without the
+fix. Unit tests live next to the code, tests of the public interface in `tests/`,
+and what needs a kernel in `ci/e2e/`.
 
 ## Commit Messages and PRs
 
@@ -197,8 +157,7 @@ Bug fixes must include a regression test that reproduces the bug.
 ### Pull request workflow
 
 1. Open a **draft PR early** for direction feedback.
-2. Before requesting review: `cargo build --release`, `cargo test --release`,
-   `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` — all clean.
+2. Before requesting review, run the checks under [Development Setup](#development-setup).
 3. Describe what the PR does, why, and how you tested it. Link the issue.
 4. **One approval** suffices for most changes. Architectural changes (wire
    format, crypto, Windows/Android service lifecycle) need a maintainer review.
@@ -214,35 +173,13 @@ Bug fixes must include a regression test that reproduces the bug.
 
 ## Areas We Especially Want Help With
 
-1. **macOS server/client** (milestone 12) — I/O Kit enumeration, IOUSBFamily
-   integration, uinput-equivalent input path.
-2. **Device compatibility** — HID, mass-storage, USB-to-serial class devices.
-3. **Performance on ARM** (Raspberry Pi) — URB buffer pool tuning, zero-copy,
-   batched submission (milestone 11).
-4. **Documentation translation** — open `docs/i18n/<lang>/` with a `TRANSLATING.md`.
-5. **Test fixtures** — captured USB descriptors from real devices.
-
-Other needs: hot-plug, isochronous transfers, IPv6, Prometheus metrics
-(milestones 11, 13).
-
-## Good First Issues
-
-1. **Add a device profile.** Create `docs/DEVICES.md` for a device you own
-   — `lsusb -v` output, VID:PID, quirks.
-2. **Add a captured-device fixture.** Drop a descriptor hex dump in
-   `shared/usbip-core/src/testdata/` with a round-trip test.
-3. **Cover a URB edge case.** Test `RET_UNLINK` ordering, short-packet
-   handling, or zero-length control transfers.
-4. **Add `tracing` instrumentation** to connection setup, URB submission,
-   or shutdown paths. Structured fields, useful at `info`, not noisy at `warn`.
-5. **Tighten an error path** — replace a lossy `map_err(...)` with a typed
-   variant. One function, one PR, one test.
-
-See also issues labelled `good first issue` on GitHub, or open one describing
-what you'd like to work on.
+1. **Trying it on real hardware**, with
+   [docs/HARDWARE-TESTS.md](docs/HARDWARE-TESTS.md). Nothing helps more.
+2. **A Mac**, to run the server and client for the first time.
+3. **Descriptor fixtures** of devices you own, see above.
+4. What [ROADMAP.md](ROADMAP.md) lists as missing.
 
 ## Release Process
 
-The maintainer cuts releases when milestones are met. The 1.0 release is
-gated on milestones 1-10 (see `ROADMAP.md`). Pre-1.0, anything on `main` may
-be tagged the same week.
+The maintainer tags a version; [docs/BUILDING.md](docs/BUILDING.md#releases) says
+what happens then.

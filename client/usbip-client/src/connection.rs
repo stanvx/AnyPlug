@@ -16,8 +16,8 @@ use usbip_core::net::configure_tcp;
 use usbip_core::pairing_code::PairingCode;
 use usbip_core::protocol::{
     encode_import_request, OpCommon, UsbIpDeviceEntry, UsbIpInterface, OP_REP_DEVLIST,
-    OP_REP_IMPORT, OP_REQ_DEVLIST, STATUS_ST_DEV_BUSY, STATUS_ST_NA, STATUS_ST_NODEV,
-    STATUS_SUCCESS,
+    OP_REP_IMPORT, OP_REQ_DEVLIST, STATUS_ST_DEV_BUSY, STATUS_ST_DEV_ERR, STATUS_ST_NA,
+    STATUS_ST_NODEV, STATUS_SUCCESS,
 };
 use usbip_core::secure::{client_pair, client_session, Mode, SecureReader, SecureWriter};
 use usbip_core::MAX_DEVICES;
@@ -26,6 +26,8 @@ use crate::client::{ClientConfig, Security};
 
 /// Time allowed for connecting, and for each exchange after that.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter, to be able to say that it was connecting that took too long.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(crate) type TunnelReader = SecureReader<BufReader<OwnedReadHalf>>;
 pub(crate) type TunnelWriter = SecureWriter<OwnedWriteHalf>;
@@ -236,7 +238,14 @@ impl Connection {
 }
 
 async fn connect(addr: &ServerAddr, config: &ClientConfig) -> UsbIpResult<TcpStream> {
-    let stream = addr.connect().await?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, addr.connect()).await.map_err(|_| {
+        let message = format!(
+            "no answer from {addr}. Is the computer on, in the same network, and does its firewall \
+             allow TCP port {}?",
+            addr.port()
+        );
+        ErrorKind::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+    })??;
     configure_tcp(&stream, config.tcp_nodelay)?;
     Ok(stream)
 }
@@ -272,10 +281,21 @@ fn is_refusal(e: &UsbIpError) -> bool {
 /// Tell the user what to do.
 fn add_pairing_hint(e: UsbIpError, addr: &ServerAddr) -> UsbIpError {
     let ErrorKind::NotPaired(message) = e.kind() else { return e };
-    let command = if cfg!(windows) { "anyplug pair-with" } else { "usbip-client pair" };
+    let command = if cfg!(windows) {
+        "anyplug pair-with"
+    } else if cfg!(target_os = "linux") {
+        "sudo usbip-client pair"
+    } else {
+        "usbip-client pair"
+    };
+    let own_keys = if usbip_core::state::root_has_other_keys() {
+        " If you paired with sudo, use sudo here too."
+    } else {
+        ""
+    };
     ErrorKind::NotPaired(format!(
-        "{message}. Pair first with \"{command} {addr} CODE\"; \"usbip-server pair\" on the other \
-         computer shows the code"
+        "{message}. Pair first with \"{command} {addr} CODE\"; the other computer shows the code \
+         with \"sudo usbip-server pair\" or \"Pair\" in the Windows app.{own_keys}"
     ))
     .into()
 }
@@ -298,12 +318,19 @@ impl Connection {
                 ErrorKind::DeviceBusy(format!("{what} is in use on the server")),
                 ErrorCategory::Transient,
             )),
-            STATUS_ST_NODEV => Err(ErrorKind::DeviceNotFound(what.into()).into()),
+            STATUS_ST_NODEV => Err(ErrorKind::DeviceNotFound(format!(
+                "the server does not share {what}; \"list\" shows what it shares"
+            ))
+            .into()),
             STATUS_ST_NA => {
                 let error = "the server only serves paired computers".to_string();
                 let addr = self.peer_addr()?.into();
                 Err(add_pairing_hint(ErrorKind::NotPaired(error).into(), &addr))
             },
+            STATUS_ST_DEV_ERR => Err(protocol_error(format!(
+                "the server could not open {what}. Its log says why; on Linux and macOS it has to \
+                 run as root"
+            ))),
             other => Err(protocol_error(format!(
                 "server failed the request for {what} (status {other})"
             ))),

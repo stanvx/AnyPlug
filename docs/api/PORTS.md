@@ -1,7 +1,7 @@
 # Port Model
 
-AnyPlug uses three TCP/UDP ports. Each serves a distinct purpose and should be
-configured independently.
+AnyPlug uses up to three ports. `--metrics-port` adds one for Prometheus, on the
+address of the wire port and without authentication.
 
 | Port | Name | Protocol | Default | Purpose |
 |------|------|----------|---------|---------|
@@ -31,8 +31,6 @@ imported device.
 usbip-server --port 3240
 ```
 
-**Config key:** `port` in `server.toml` / `PUT /api/config`
-
 **Firewall:**
 - Linux: `sudo ufw allow 3240/tcp`
 - Windows (Admin PowerShell):
@@ -55,7 +53,7 @@ and its token controls the server, so put a TLS proxy in front of it or use a
 VPN before opening it to a network.
 
 **Authentication:** every endpoint except `GET /api/health` needs the token that
-`usbip-server token` prints, or that the environment variable
+`sudo usbip-server token` prints, or that the environment variable
 `ANYPLUG_API_TOKEN` sets (at least 16 characters):
 
 - `Authorization: Bearer TOKEN`
@@ -75,8 +73,6 @@ Never put it into a URL.
 ```
 usbip-server --api-port 3241
 ```
-
-**Config key:** `api_port` in `server.toml` / `PUT /api/config`
 
 **Endpoints:**
 - `GET  /api/health` — `{"status":"ok"}`, without a token
@@ -104,8 +100,8 @@ usbip-server --api-port 3241
 **What flows here:** UDP multicast packets advertising `_usbip._tcp.local`
 services. Lets clients discover servers without manual IP configuration.
 
-**Who listens:** `usbip-server` broadcasts via Avahi (Linux) or native mDNS
-(macOS / Windows) on this port. The server announces itself as
+**Who listens:** `usbip-server` and `usbip-client discover`, with an mDNS
+implementation of their own; Avahi is not needed. The server announces itself as
 `_usbip._tcp.local`. Everybody on the network can read this, so the TXT record of
 a server that needs pairing only says `pairing=required`. With `--allow-unpaired`
 it lists the devices.

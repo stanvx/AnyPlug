@@ -3,9 +3,9 @@
 #
 # Usage:
 #   ./ci/package-release.sh tar OUT_DIR SUFFIX BINARY...
-#       writes OUT_DIR/NAME-SUFFIX.tar.gz for each binary, with the binary at
-#       the top level. The installers in packaging/ and docs/SETUP.md download
-#       these names, for example usbip-server-aarch64-linux.tar.gz.
+#       writes OUT_DIR/NAME-SUFFIX.tar.gz for each binary, with the binary and
+#       its systemd unit or launchd job at the top level. packaging/install.sh
+#       downloads these names, for example usbip-server-aarch64-linux.tar.gz.
 #   ./ci/package-release.sh check DIR
 #       fails unless DIR holds exactly the files of a full release, none of
 #       them empty, and then writes DIR/SHA256SUMS.
@@ -21,6 +21,7 @@ ASSETS=(
     usbip-server-universal-macos.tar.gz
     usbip-server-x86_64-windows.zip
     anyplug-x86_64-windows.zip
+    anyplug-x86_64-windows-setup.exe
     anyplug-app-release.apk
     anyplug-tv-release.apk
 )
@@ -41,7 +42,12 @@ tar)
         stage="$(mktemp -d)"
         install -m 755 "${binary}" "${stage}/${name}"
         install -m 644 "${repo}/LICENSE" "${stage}/LICENSE"
-        tar -czf "${out}/${name}-${suffix}.tar.gz" -C "${stage}" "${name}" LICENSE
+        case "${suffix}" in
+        *-macos) service="${repo}/macos/io.github.stanvx.anyplug.server.plist" ;;
+        *) service="${repo}/packaging/systemd/${name}.service" ;;
+        esac
+        install -m 644 "${service}" "${stage}/"
+        tar -czf "${out}/${name}-${suffix}.tar.gz" -C "${stage}" .
         rm -rf "${stage}"
         echo "Packed ${out}/${name}-${suffix}.tar.gz"
     done

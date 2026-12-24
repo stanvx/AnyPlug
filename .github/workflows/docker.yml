@@ -72,7 +72,7 @@ jobs:
       - name: The image starts and listens
         run: |
           docker run --detach --name anyplug anyplug-server:test \
-            --bind 0.0.0.0 --port 3240 --no-confirm --fake-devices 1-1:046d:c261
+            --bind 0.0.0.0 --port 3240 --allow-unpaired --fake-devices 1-1:046d:c261
           for _ in $(seq 40); do
             if docker exec anyplug grep -q ':0CA8 0*:0000 0A' /proc/net/tcp; then
               docker logs anyplug

@@ -1,51 +1,30 @@
-# =============================================================================
-# AnyPlug Server — Home Assistant Add-on Dockerfile
-# Multi-stage: build Rust binary, package into HA base image.
-# =============================================================================
-
-# ---- Build stage ----
-FROM rust:1.86-slim-bookworm AS builder
-
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-        libusb-1.0-0-dev \
-        pkg-config \
-        cmake \
-        && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /build
-
-# Dependency cache layer
-COPY Cargo.toml Cargo.lock ./
-COPY shared/usbip-core/Cargo.toml shared/usbip-core/
-COPY server/usbip-server/Cargo.toml server/usbip-server/
-RUN mkdir -p shared/usbip-core/src server/usbip-server/src && \
-    echo "fn main() {}" > server/usbip-server/src/main.rs && \
-    touch shared/usbip-core/src/lib.rs && \
-    cargo fetch
-
-# Full source and build
-COPY . .
-RUN cargo build --release -p usbip-server && \
-    cp target/release/usbip-server /out/usbip-server
-
-# ---- Runtime stage ----
-ARG BUILD_FROM
+# The Home Assistant add-on: the released static usbip-server in Home
+# Assistant's base image. Home Assistant builds it with only this folder as
+# context, so it cannot compile the server.
+ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base:latest
 FROM $BUILD_FROM
 
-RUN apk add --no-cache \
-     libusb \
-     ca-certificates \
-     tzdata \
-     bash \
-     jq
+ARG BUILD_ARCH=amd64
+# "latest", or a tag such as v0.6.0. Releases up to v0.5.1 do not have the files.
+ARG ANYPLUG_RELEASE=latest
+ARG RELEASES_URL=https://github.com/stanvx/AnyPlug/releases
 
-COPY --from=builder /out/usbip-server /usr/local/bin/usbip-server
+RUN apk add --no-cache curl jq
+RUN set -eu; \
+    case "${BUILD_ARCH}" in \
+        amd64) file=usbip-server-x86_64-linux.tar.gz ;; \
+        aarch64) file=usbip-server-aarch64-linux.tar.gz ;; \
+        *) echo "There is no build for ${BUILD_ARCH}" >&2; exit 1 ;; \
+    esac; \
+    if [ "${ANYPLUG_RELEASE}" = latest ]; then url="${RELEASES_URL}/latest/download"; \
+    else url="${RELEASES_URL}/download/${ANYPLUG_RELEASE}"; fi; \
+    mkdir /tmp/anyplug; cd /tmp/anyplug; \
+    curl -fsSL -O "${url}/${file}" -O "${url}/SHA256SUMS"; \
+    grep " ${file}\$" SHA256SUMS | sha256sum -c -; \
+    tar -xzf "${file}" usbip-server 2>/dev/null || tar -xzf "${file}" ./usbip-server; \
+    install -m 755 usbip-server /usr/local/bin/usbip-server; \
+    cd /; rm -r /tmp/anyplug; \
+    usbip-server --help > /dev/null
 
-# Add-on entrypoint
-COPY homeassistant/addon/run.sh /run.sh
-RUN chmod +x /run.sh
-
-WORKDIR /data
-
-ENTRYPOINT ["/run.sh"]
+COPY run.sh /run.sh
+CMD ["/bin/sh", "/run.sh"]

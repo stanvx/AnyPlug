@@ -2,7 +2,7 @@
 #
 #   Linux x86_64, arm64, armv7   static usbip-server and usbip-client
 #   macOS universal              usbip-server
-#   Windows x86_64               anyplug.exe, usbip-server.exe
+#   Windows x86_64               anyplug.exe, its installer, usbip-server.exe
 #   Android                      phone and TV APK
 #
 # ci/package-release.sh lists the files of a complete release. If one is
@@ -121,6 +121,13 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Compress-Archive -Path target/release/anyplug.exe, LICENSE -DestinationPath dist/anyplug-x86_64-windows.zip
           Compress-Archive -Path target/release/usbip-server.exe, LICENSE -DestinationPath dist/usbip-server-x86_64-windows.zip
+      - name: Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nsis --yes --no-progress
+          & 'C:\Program Files (x86)\NSIS\makensis.exe' /DEXE_DIR=..\..\target\release /DOUT_FILE=..\..\dist\anyplug-x86_64-windows-setup.exe installer\windows\anyplug.nsi
+          if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -139,7 +146,6 @@ jobs:
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
       ANDROID_COMPILE_SDK: '34'
       ANDROID_BUILD_TOOLS: 34.0.0
-      ANDROID_NDK: 27.0.12077973
     steps:
       - uses: actions/checkout@v4
 
@@ -153,16 +159,11 @@ jobs:
           set +o pipefail # "yes" always ends with SIGPIPE
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install \
             "platforms;android-${ANDROID_COMPILE_SDK}" \
-            "build-tools;${ANDROID_BUILD_TOOLS}" \
-            "ndk;${ANDROID_NDK}"
-          for dir in "platforms/android-${ANDROID_COMPILE_SDK}" \
-            "build-tools/${ANDROID_BUILD_TOOLS}" "ndk/${ANDROID_NDK}"; do
+            "build-tools;${ANDROID_BUILD_TOOLS}"
+          for dir in "platforms/android-${ANDROID_COMPILE_SDK}" "build-tools/${ANDROID_BUILD_TOOLS}"; do
             [[ -d "${ANDROID_HOME}/${dir}" ]] || { echo "::error::${dir} is not installed"; exit 1; }
           done
-          {
-            echo "sdk.dir=${ANDROID_HOME}"
-            echo "ndk.dir=${ANDROID_HOME}/ndk/${ANDROID_NDK}"
-          } > android/local.properties
+          echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
 
       - name: Decode the signing key
         env:
@@ -227,11 +228,12 @@ jobs:
             echo "| Linux arm64 | \`usbip-server-aarch64-linux.tar.gz\`, \`usbip-client-aarch64-linux.tar.gz\` |"
             echo "| Linux armv7 | \`usbip-server-armv7-linux-gnueabihf.tar.gz\`, \`usbip-client-armv7-linux-gnueabihf.tar.gz\` |"
             echo "| macOS, Apple silicon and Intel | \`usbip-server-universal-macos.tar.gz\` |"
-            echo "| Windows x86_64 | \`anyplug-x86_64-windows.zip\`, \`usbip-server-x86_64-windows.zip\` |"
+            echo "| Windows x86_64 | \`anyplug-x86_64-windows-setup.exe\`, \`anyplug-x86_64-windows.zip\`, \`usbip-server-x86_64-windows.zip\` |"
             echo "| Android phone | \`anyplug-app-release.apk\` |"
             echo "| Android TV | \`anyplug-tv-release.apk\` |"
             echo ""
             echo "The Linux binaries are static and run on any distribution."
+            echo "Linux and macOS can install them with [packaging/install.sh](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/packaging/install.sh)."
             echo "Verify downloads with \`sha256sum --check --ignore-missing SHA256SUMS\`."
             echo ""
             ci/gen-changelog.sh "${GITHUB_SHA}" "${previous}"
