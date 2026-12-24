@@ -93,17 +93,10 @@ Then `sudo systemctl daemon-reload && sudo systemctl enable --now usbip-server`.
 ### Full passthrough (kernel VHCI)
 
 ```bash
-sudo modprobe usbip-vudc
-echo "usbip-vudc" | sudo tee -a /etc/modules
-sudo usbip-client --connect 192.168.1.100:3240 --busid 1-1
+sudo modprobe vhci-hcd
+echo "vhci-hcd" | sudo tee -a /etc/modules
+sudo usbip-client connect 192.168.1.100:3240 1-1
 lsusb && dmesg | tail -20  # verify
-```
-
-### uinput fallback (input devices only)
-
-```bash
-sudo modprobe uinput
-usbip-client --connect 192.168.1.100:3240
 ```
 
 ### Auto-discovery via mDNS
@@ -175,7 +168,7 @@ Requires **Administrator privileges** (VHCI driver installation).
 - Android 11+ (API 30+)
 - USB OTG cable (server mode)
 - USB Host support
-- **Root recommended** for VHCI passthrough. Non-root uses uinput (HID only).
+- **Root and a kernel with `vhci-hcd`** to use remote devices. Sharing needs neither.
 
 ### Install
 
@@ -200,7 +193,7 @@ adb install anyplug-tv-release.apk
 2. Select a discovered server or enter a manual address.
 3. Tap **"Connect"** next to the device.
 
-Rooted: VHCI (local USB). Non-rooted: uinput (HID only, no force feedback).
+This needs root and a kernel with `vhci-hcd`, and is experimental. Other devices can share only.
 
 ---
 

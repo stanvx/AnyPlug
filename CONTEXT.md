@@ -17,7 +17,7 @@ _Avoid_: Host, exporter, source
 
 **Client**:
 Machine that imports an exported USB device and presents it as locally attached.
-Linux: vhci-hcd. Windows: WinUSB. Android: VHCI module (rooted) or uinput fallback.
+Linux: vhci-hcd. Windows: usbip-win2 (not implemented yet). Android: vhci-hcd, rooted devices only.
 _Avoid_: Guest, importer, consumer, target
 
 **Device class scope (v1.0)**:

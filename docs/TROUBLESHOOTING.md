@@ -150,13 +150,12 @@ Error 5: Access Denied
 ### Linux -- Module not found
 
 ```
-modprobe: FATAL: Module usbip-vudc not found
+modprobe: FATAL: Module vhci-hcd not found
 ```
 
 **Fixes:**
 1. Install kernel headers: `sudo apt install linux-headers-$(uname -r)`, then build module.
-2. Use uinput fallback: `sudo modprobe uinput && usbip-client --connect 192.168.1.100:3240 --busid 1-1 --use-uinput`
-3. Kernel lacks VHCI -- consider custom kernel or different distro.
+2. Kernel lacks VHCI -- consider custom kernel or different distro.
 
 ### Linux -- Import succeeds but no device appears
 
@@ -166,7 +165,7 @@ dmesg | grep usbip
 usbip-client status
 ```
 
-**Fix:** Client may not have called attach ioctl. Ensure client runs with appropriate permissions.
+**Fix:** Run the client as root, and check `cat /sys/devices/platform/vhci_hcd.0/status` for an attached port.
 
 ### Windows -- VHCI driver not installed
 
@@ -190,14 +189,6 @@ Android may kill the service under memory pressure. Disable battery optimization
 ### "USB device not accessible" on Android 12+
 
 Grant USB permission when prompted, or `Settings -> Connected devices -> USB -> AnyPlug -> Grant`.
-
-### Non-rooted -- uinput issues
-
-```bash
-adb shell ls -la /dev/uinput  # missing if kernel lacks CONFIG_INPUT_UINPUT
-```
-
-**Limitations:** HID only, no force feedback, some complex HID devices may not fully function.
 
 ---
 
@@ -281,7 +272,7 @@ RUST_LOG=trace usbip-server    # URB dumps
 | Linux (manual) | stderr/stdout |
 | Windows (service) | `%PROGRAMDATA%\anyplug\logs\service.log` |
 | Windows (GUI) | `%APPDATA%\anyplug\logs\app.log` |
-| Android | `adb logcat -s AnyPlug,RustBridge` |
+| Android | `adb logcat -s AnyPlug` |
 
 ### Common log patterns
 

@@ -84,18 +84,9 @@ Formula: pool_size = max(observed_urbs_per_sec * 2, 1024)
 
 ---
 
-## Batch URB Submission
+## Reply Writes
 
-The batcher (`server/usbip-server/src/batcher.rs`) coalesces multiple URBs into a single TCP segment by holding each URB for a configurable flush interval. This reduces syscall overhead at the cost of added latency per URB.
-
-| Flush interval | CPU savings | Added latency | Best for |
-|---------------|-------------|---------------|----------|
-| 100 µs | 5-10% | ~50 µs avg | Low-latency (HID, wheel) |
-| 500 µs | 20-30% | ~250 µs avg | Bulk (mass storage) |
-| 1 ms | 40-50% | ~500 µs avg | Throughput-sensitive |
-| None | 0% | 0 µs | Minimum latency |
-
-Default is **100 µs** — balances CPU and latency for HID devices.
+The server writes each completed URB immediately. Completions that are already queued share one write; nothing is held back to form a batch.
 
 ---
 

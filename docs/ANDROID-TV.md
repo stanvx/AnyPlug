@@ -97,7 +97,7 @@ Import a remote device to your Android TV.
 3. Select discovered server or enter manual address.
 4. Select device, press "Connect".
 
-The foreground service starts. Connectivity via TCP 3240. If the TV is **rooted**: VHCI attaches the device as full USB (includes force feedback). If **not rooted**: uinput fallback creates an input device (HID only, no force feedback).
+The foreground service starts. Connectivity via TCP 3240. If the TV is **rooted**: VHCI attaches the device as full USB (includes force feedback). This needs a kernel that includes `vhci-hcd` and is experimental. If **not rooted**, the TV can share devices but cannot use remote ones.
 
 ---
 
@@ -123,20 +123,15 @@ Critical on Android 8+ to prevent the OS from killing the process.
 - **Background:** Service continues on Home press. Notification visible.
 - **Stop:** Select "Stop" in the app or disconnect explicitly.
 - **Kill:** Swiping from recent tasks does not stop the service on most Android TV versions.
-- **Crash:** `START_STICKY` return value means Android restarts the service if it crashes.
+- **Crash:** The service does not restart itself. Open the app and share the device again.
 
 ---
 
 ## Known Limitations
 
-### Non-Rooted TV — No Force Feedback
+### Non-Rooted TV — Sharing Only
 
-Most Android TV devices are not rooted. The uinput fallback provides:
-- Wheel position and rotation
-- Pedal inputs (gas, brake, clutch)
-- Buttons and D-pad
-
-But no force feedback or centering spring. **Workaround:** Use TV as server (export wheel) and connect from a PC client. For TV client, force feedback requires root.
+Most Android TV devices are not rooted, and Android gives apps no way to attach a remote USB device without root. **Workaround:** Use TV as server (export wheel) and connect from a PC client.
 
 ### USB Power
 
@@ -212,7 +207,7 @@ cd /home/localadmin/anyplug/android
 |----------|-------|----------------|
 | Best: TV as Server | Wheel plugged into TV, TV exports to PC running sim game | Full FFB on PC client |
 | OK: TV as Client (Rooted) | PC server with wheel, TV runs sim game with VHCI | Full FFB on TV |
-| Limited: TV as Client (Non-Rooted) | PC server, TV runs sim game, uinput fallback | No FFB, wheel + buttons only |
+| Not supported: TV as Client (Non-Rooted) | Android offers no way to attach a remote USB device | None |
 
 ---
 

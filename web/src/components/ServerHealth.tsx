@@ -116,7 +116,7 @@ export default function ServerHealth() {
           <MetricCard
             icon={<Clock size={18} className="text-anyplug-400" />}
             label="Uptime"
-            value={formatUptime(status.uptime_secs || status.uptime)}
+            value={formatUptime(status.uptime_secs ?? status.uptime ?? 0)}
           />
           <MetricCard
             icon={<Radio size={18} className="text-[#2b9a5e]" />}
@@ -137,7 +137,7 @@ export default function ServerHealth() {
           <MetricCard
             icon={<HardDrive size={18} className="text-[#8b8fa3]" />}
             label="Memory (RSS)"
-            value={formatMemory(status.memory_usage)}
+            value={status.memory_usage === undefined ? 'Unavailable' : formatMemory(status.memory_usage)}
           />
           <MetricCard
             icon={<AlertTriangle size={18} className={status.error_count > 0 ? 'text-yellow-400' : 'text-[#8b8fa3]'} />}
