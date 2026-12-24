@@ -13,6 +13,7 @@ crc32fast.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 ring.workspace = true
+snow.workspace = true
 uuid.workspace = true
 crossbeam.workspace = true
 rand.workspace = true
@@ -21,8 +22,12 @@ socket2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion.workspace = true
+tempfile = "3"
 toml = "0.8"
 
 [[bench]]

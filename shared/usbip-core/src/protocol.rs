@@ -25,11 +25,20 @@ pub const OP_REQ_IMPORT: u16 = 0x8003;
 /// Reply to import request (server to client).
 pub const OP_REP_IMPORT: u16 = 0x0003;
 
-/// AnyPlug extension: start an encrypted tunnel (client to server).
+/// Encrypted tunnel without authentication, of AnyPlug up to 0.5. Always
+/// refused, because it would let anybody in.
+pub const OP_REQ_LEGACY_SECURE: u16 = 0x8F01;
+/// Reply to [`OP_REQ_LEGACY_SECURE`].
+pub const OP_REP_LEGACY_SECURE: u16 = 0x0F01;
+/// AnyPlug extension: start an authenticated session (client to server).
 /// Not part of kernel USB/IP; see [`crate::secure`].
-pub const OP_REQ_SECURE: u16 = 0x8F01;
-/// AnyPlug extension: reply to [`OP_REQ_SECURE`].
-pub const OP_REP_SECURE: u16 = 0x0F01;
+pub const OP_REQ_SESSION: u16 = 0x8F02;
+/// AnyPlug extension: reply to [`OP_REQ_SESSION`].
+pub const OP_REP_SESSION: u16 = 0x0F02;
+/// AnyPlug extension: exchange identity keys with the help of a pairing code.
+pub const OP_REQ_PAIR: u16 = 0x8F03;
+/// AnyPlug extension: reply to [`OP_REQ_PAIR`].
+pub const OP_REP_PAIR: u16 = 0x0F03;
 
 // ─── Operation status codes (usbip-utils `ST_*`) ─────────────────
 

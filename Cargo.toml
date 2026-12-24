@@ -26,6 +26,7 @@ byteorder = "1.5"
 zerocopy = "0.8"
 crc32fast = "1.4"
 ring = "0.17"
+snow = { version = "0.10.3", default-features = false, features = ["ring-accelerated", "use-curve25519", "std"] }
 rusb = "0.9"
 mdns-sd = "0.11"
 clap = { version = "4", features = ["derive"] }
