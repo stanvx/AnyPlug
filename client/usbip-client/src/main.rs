@@ -298,9 +298,5 @@ async fn connect(client: Client, server: ServerAddr, busid: &str) -> UsbIpResult
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
-    Ok(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-}
+#[cfg(windows)]
+use usbip_client::console::termination_signal;

@@ -109,55 +109,77 @@ usbip-client --discover
 
 ## Windows Server Setup
 
-### Prerequisites
+Sharing devices needs no driver from AnyPlug, but each shared device must use the **WinUSB** driver.
 
-- Windows 10/11 (64-bit)
-- Rust toolchain (if building from source)
-- NSIS (if building installer -- see [BUILDING.md](BUILDING.md))
+### Install
 
-### Option A: Installer (recommended)
+Download `anyplug-x86_64-windows.zip` from the [releases page](https://github.com/stanvx/anyplug/releases) and unpack it, or build the installer yourself, see [BUILDING.md](BUILDING.md).
 
-1. Download `USB-Passthrough-Setup.exe` from the [releases page](https://github.com/stanvx/anyplug/releases) and run it. The installer configures the binary, Windows Service, and firewall rules for port 3240.
+### Which devices can be shared
 
-### Option B: Manual / Portable
+AnyPlug opens devices with libusb, and libusb can only open devices whose Windows driver allows it. Most devices come with another driver:
 
-```powershell
-Invoke-WebRequest -Uri "https://github.com/stanvx/anyplug/releases/latest/download/usbip-server-x86_64-windows.zip" -OutFile usbip-server.zip
-Expand-Archive usbip-server.zip && cd usbip-server
-```
+| Driver | Typical devices | Can be shared |
+|--------|-----------------|---------------|
+| `WinUSB`, `libusbK`, `libusb0` | Boards, programmers, some instruments | Yes |
+| `HidUsb` | Keyboards, mice, wheels, many controllers | No, Windows keeps input devices to itself |
+| `usbccgp` | Composite devices, such as headsets with buttons | No, Windows splits them up |
+| Others (`USBSTOR`, `xusb22`, ...) | Drives, Xbox controllers | No, used by that driver |
+
+`anyplug devices` and the "Share devices of this PC" tab show this for every connected device.
+
+To share a device from the lower rows, replace its driver with WinUSB, for example with [Zadig](https://zadig.akeo.ie) (enable *Options > List All Devices*; for a composite device disable *Ignore Hubs or Composite Parents* and choose the parent). The device then **stops working on this PC** until you uninstall that driver in Device Manager and tick the option to delete it. Never do this to your only keyboard or mouse. If that is not acceptable, share the device from Linux instead, where none of this is needed.
 
 ### Run
 
 ```powershell
-.\usbip-server-windows.exe                      # GUI (system tray)
-usbip-server-service.exe install && start       # Windows Service
-.\usbip-server.exe --allow 046d:c261            # CLI foreground
+anyplug.exe                              # window: tick the devices, "Start sharing"
+anyplug.exe serve --allow 046d:c261      # command line, until Ctrl+C
 ```
 
-Run as Administrator: `Start-Process .\usbip-server.exe -Verb RunAs`.
+Windows asks whether to allow AnyPlug through the firewall; allow it for private networks.
+
+### Service
+
+If installed with the installer, right-click **Install Service** in the start menu and choose *Run as administrator*. By hand, in an elevated Command Prompt:
+
+```bat
+sc create AnyPlug binPath= "\"C:\Program Files\AnyPlug\anyplug.exe\" serve --service --no-confirm --allow 046d:c261" start= auto
+sc start AnyPlug
+```
+
+Without `--allow` the service shares every device that uses WinUSB. `sc stop AnyPlug` ends all sessions and gives the devices back.
 
 ---
 
 ## Windows Client Setup
 
+### Install the driver
+
+Using remote devices needs [usbip-win2](https://github.com/vadimgrn/usbip-win2), a separate free project (BSD 2-Clause). AnyPlug does not include it.
+
+1. Create a restore point, as that project recommends.
+2. Install version **0.9.8.1** from its [releases page](https://github.com/vadimgrn/usbip-win2/releases). It needs Windows 10 version 1903 or later on x64, or Windows 11 on ARM64.
+3. Restart Windows.
+4. Run `anyplug.exe driver` to check it.
+
+Its layout changes between releases, so AnyPlug refuses older versions. The releases are signed by Microsoft, so test mode is not needed.
+
+### Connect
+
+In the window: enter the server address, click **List devices**, then **Connect**. Or on the command line:
+
 ```powershell
-# Connect and import device
-usbip-client.exe --connect 192.168.1.100:3240 --busid 1-1
-
-# List available devices
-usbip-client.exe --list 192.168.1.100:3240
-
-# With encryption
-usbip-client.exe --connect 192.168.1.100:3240 --busid 1-1 --encrypt
+anyplug.exe list 192.168.1.100
+anyplug.exe connect 192.168.1.100 --busid 1-1
+anyplug.exe connect 192.168.1.100 --busid 1-1 --encrypt
 ```
 
-### GUI Client
+The port defaults to 3240. No administrator rights are needed. Closing the window, or Ctrl+C, disconnects the device.
 
-1. Launch `usbip-client-gui.exe`.
-2. Click **"Discover Servers"** (mDNS) or enter a manual address.
-3. Select a device and click **"Connect"** -- it appears in Device Manager.
+The driver connects to the server by itself, so without encryption no traffic passes through AnyPlug. With `--encrypt` the driver connects to AnyPlug on this PC, which adds a little latency, and the driver's own tools show the device at `127.0.0.1` with a random bus ID.
 
-Requires **Administrator privileges** (VHCI driver installation).
+If AnyPlug is killed instead of closed, an unencrypted device stays connected. Connect it again in AnyPlug to take it over, or run `usbip detach --all` from usbip-win2.
 
 ---
 
@@ -275,8 +297,8 @@ evtest  # should show the device
 |----------|------|
 | Linux (systemd) | `journalctl -u usbip-server` |
 | Linux (manual) | stderr/stdout; set `RUST_LOG=debug` for verbose |
-| Windows (service) | `%PROGRAMDATA%\anyplug\logs\` |
-| Windows (GUI) | `%APPDATA%\anyplug\logs\` |
+| Windows (service) | `%PROGRAMDATA%\AnyPlug\service.log`, for the current run |
+| Windows (command line) | stderr; set `$env:RUST_LOG="debug"` for verbose |
 | Android | `adb logcat -s AnyPlug` |
 
 ---

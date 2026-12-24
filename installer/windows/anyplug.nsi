@@ -1,9 +1,11 @@
 ; AnyPlug Windows Installer — NSIS script
-; Creates a portable installer for the AnyPlug USB/IP passthrough service + GUI.
+; Installs the AnyPlug program. Using remote devices also needs the usbip-win2
+; driver, which has its own installer and license and is not included here; the
+; last page links to it.
 ; ----------------------------------------------------------------------------
 
 !define PRODUCT_NAME "AnyPlug"
-!define PRODUCT_VERSION "0.1.0"
+!define PRODUCT_VERSION "0.5.0"
 !define PRODUCT_PUBLISHER "AnyPlug Contributors"
 !define PRODUCT_WEB_SITE "https://github.com/stanvx/AnyPlug"
 
@@ -32,7 +34,7 @@ RequestExecutionLevel admin
 ; ----------------------------------------
 ; Version info
 ; ----------------------------------------
-VIProductVersion "0.1.0.0"
+VIProductVersion "${PRODUCT_VERSION}.0"
 VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
 VIAddVersionKey "FileVersion" "${PRODUCT_VERSION}"
 VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
@@ -54,6 +56,8 @@ VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
 !insertmacro MUI_PAGE_LICENSE "../../LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_LINK "Get the usbip-win2 driver (needed to use remote devices)"
+!define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/vadimgrn/usbip-win2/releases"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -75,19 +79,25 @@ Section "AnyPlug (required)" SecMain
   ; Main binary
   File "${REPO_ROOT_OVERRIDE}\target\x86_64-pc-windows-gnu\release\anyplug.exe"
 
-  ; Service helper — install/remove scripts
+  ; Service helper - install/remove scripts. The service name must match
+  ; windows/src/service.rs. Add --allow VID:PID to share only some devices.
   FileOpen $0 "$INSTDIR\install-service.bat" w
   FileWrite $0 '@echo off$\r$\n'
-  FileWrite $0 'sc create AnyPlug binPath="$INSTDIR\anyplug.exe service" start=auto$\r$\n'
-  FileWrite $0 'sc description AnyPlug "AnyPlug USB/IP passthrough service"$\r$\n'
-  FileWrite $0 'echo Service installed. Start with: sc start AnyPlug$\r$\n'
+  FileWrite $0 'net session >nul 2>&1 || (echo Right-click this and choose "Run as administrator". & pause & exit /b 1)$\r$\n'
+  FileWrite $0 'sc create AnyPlug binPath= "\"$INSTDIR\anyplug.exe\" serve --service --no-confirm" start= auto$\r$\n'
+  FileWrite $0 'sc description AnyPlug "Shares USB devices that use the WinUSB driver"$\r$\n'
+  FileWrite $0 'netsh advfirewall firewall add rule name="AnyPlug" dir=in action=allow protocol=TCP localport=3240 profile=private program="$INSTDIR\anyplug.exe"$\r$\n'
+  FileWrite $0 'sc start AnyPlug$\r$\n'
+  FileWrite $0 'pause$\r$\n'
   FileClose $0
 
   FileOpen $1 "$INSTDIR\remove-service.bat" w
   FileWrite $1 '@echo off$\r$\n'
+  FileWrite $1 'net session >nul 2>&1 || (echo Right-click this and choose "Run as administrator". & pause & exit /b 1)$\r$\n'
   FileWrite $1 'sc stop AnyPlug$\r$\n'
   FileWrite $1 'sc delete AnyPlug$\r$\n'
-  FileWrite $1 'echo Service removed.$\r$\n'
+  FileWrite $1 'netsh advfirewall firewall delete rule name="AnyPlug"$\r$\n'
+  FileWrite $1 'pause$\r$\n'
   FileClose $1
 
   ; Write uninstaller
@@ -120,9 +130,11 @@ SectionEnd
 ; ----------------------------------------
 Section "Uninstall"
   ; Stop and remove service
-  ExecWait '"$INSTDIR\anyplug.exe" service --stop'
-  Sleep 1000
+  ExecWait 'sc stop AnyPlug'
+  ; Sessions get a few seconds to end
+  Sleep 5000
   ExecWait 'sc delete AnyPlug'
+  ExecWait 'netsh advfirewall firewall delete rule name="AnyPlug"'
 
   ; Remove files
   Delete "$INSTDIR\anyplug.exe"

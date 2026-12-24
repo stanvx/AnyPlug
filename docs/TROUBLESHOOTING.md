@@ -101,7 +101,7 @@ lsusb | grep <vendor>
 ls -la /dev/bus/usb/001/003   # check permissions
 ```
 
-**Fixes:** Try different USB port (USB 2.0 for some devices). Apply udev rules ([SETUP.md](SETUP.md)). Run server as root/sudo. Windows: run as Administrator.
+**Fixes:** Try different USB port (USB 2.0 for some devices). Apply udev rules ([SETUP.md](SETUP.md)). Run server as root/sudo. Windows: the device needs the WinUSB driver, see [SETUP.md](SETUP.md#which-devices-can-be-shared).
 
 ### Client can list server, but import fails
 
@@ -131,17 +131,15 @@ Error: failed to open /dev/usbip-vudc: Permission denied
 
 **Fix:** `sudo usbip-client --connect 192.168.1.100:3240 --busid 1-1`
 
-### Windows -- "Access Denied"
+### Windows -- "access denied"
 
-**Fix:** Right-click "Run as Administrator" or `Start-Process .\usbip-server.exe -Verb RunAs`.
+For a shared device: another Windows driver uses it, and running as administrator does not help. See [Which devices can be shared](SETUP.md#which-devices-can-be-shared).
 
-### Windows -- Service won't start (Error 5)
+For the usbip-win2 driver: it normally accepts every user. Try as administrator; if that works, a security policy restricts it.
 
-```
-Error 5: Access Denied
-```
+### Windows -- Installing the service fails with error 5
 
-**Fix:** `sc.exe config usbip-server-service obj=".\Administrator" password="***"`
+**Fix:** Right-click **Install Service** and choose *Run as administrator*.
 
 ---
 
@@ -167,12 +165,17 @@ usbip-client status
 
 **Fix:** Run the client as root, and check `cat /sys/devices/platform/vhci_hcd.0/status` for an attached port.
 
-### Windows -- VHCI driver not installed
+### Windows -- driver missing or unsupported
 
-```powershell
-pnputil /enum-drivers | findstr usbip
-pnputil /add-driver "C:\Program Files\AnyPlug\drivers\usbipvhci.inf" /install
-```
+`anyplug.exe driver` tells what is wrong:
+
+- **Not installed or not running**: install [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) and restart Windows. Device Manager should show "USBip 3.X Emulated Host Controller" under *Universal Serial Bus controllers*, without a warning sign.
+- **Version not supported**: install version 0.9.8.1. Uninstall the old version first, and restart after both steps.
+- **Access denied**: see above.
+
+### Windows -- a device comes back after disconnecting
+
+The driver restores lost connections by itself, 30 seconds later at the earliest. AnyPlug cancels that, but cannot if it was killed. Run `usbip detach --all` from usbip-win2, or restart Windows.
 
 ---
 
@@ -194,26 +197,21 @@ Grant USB permission when prompted, or `Settings -> Connected devices -> USB -> 
 
 ## Windows Issues
 
-### Device not enumerating on server
+### A device cannot be shared
+
+Run `anyplug.exe devices`. It lists every connected USB device and why it cannot be shared, if so. See [Which devices can be shared](SETUP.md#which-devices-can-be-shared).
+
+### Firewall blocks the server
+
+In an elevated PowerShell:
 
 ```powershell
-$env:RUST_LOG="debug"
-.\usbip-server.exe
-# Look for: DEBUG usbip_server::winusb: Found device: 046d:c261
+New-NetFirewallRule -DisplayName "AnyPlug Server" -Direction Inbound -Protocol TCP -LocalPort 3240 -Profile Private -Action Allow
 ```
 
-**Fixes:** Run as Administrator. Check Device Manager > Human Interface Devices. Try different USB port.
+### The service does not stay running
 
-### Firewall blocking connection
-
-```powershell
-New-NetFirewallRule -DisplayName "AnyPlug Server" -Direction Inbound -Protocol TCP -LocalPort 3240 -Action Allow
-New-NetFirewallRule -DisplayName "AnyPlug Client" -Direction Outbound -Protocol TCP -RemotePort 3240 -Action Allow
-```
-
-### GUI tray icon not appearing
-
-Check notification area settings (click arrow in system tray to show hidden icons).
+See `%PROGRAMDATA%\AnyPlug\service.log`. A common reason is another program on port 3240, such as `usbipd-win`.
 
 ---
 
@@ -270,8 +268,8 @@ RUST_LOG=trace usbip-server    # URB dumps
 |----------|----------|
 | Linux (systemd) | `journalctl -u usbip-server -f` |
 | Linux (manual) | stderr/stdout |
-| Windows (service) | `%PROGRAMDATA%\anyplug\logs\service.log` |
-| Windows (GUI) | `%APPDATA%\anyplug\logs\app.log` |
+| Windows (service) | `%PROGRAMDATA%\AnyPlug\service.log`, for the current run |
+| Windows (command line) | stderr; set `$env:RUST_LOG="debug"` for verbose |
 | Android | `adb logcat -s AnyPlug` |
 
 ### Common log patterns
@@ -300,7 +298,7 @@ TRACE usbip_server::usb: URB seqnum=1025 ep=0x81 dir=IN flags=0x0200 actual=64 d
 | Issue | Status | Workaround |
 |-------|--------|------------|
 | Force feedback not working on non-rooted Android | By design (no kernel VHCI) | Use rooted device or Linux client |
-| Windows VHCI driver requires reboot after install | Known limitation | Reboot once after first install |
+| usbip-win2 requires a restart after installing or removing it | Known limitation of that driver | Restart Windows |
 | mDNS not working across VLANs | mDNS protocol limit | Use direct IP: `usbip-client --connect <IP>:3240` |
 | Encryption adds latency on Raspberry Pi | Expected (no HW AES) | Disable encryption on LAN |
 | Some USB 3.0 ports give enumeration issues on certain devices | Known hardware quirk | Use USB 2.0 port |
