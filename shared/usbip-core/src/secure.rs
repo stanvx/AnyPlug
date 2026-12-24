@@ -29,7 +29,7 @@ use snow::{Builder, HandshakeState, StatelessTransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::error::{ErrorKind, UsbIpError, UsbIpResult};
+use crate::error::{ErrorCategory, ErrorKind, UsbIpError, UsbIpResult};
 use crate::keyring::{clean_name, Identity, Keyring, PairingRefusal, Peer, PublicKey, KEY_SIZE};
 use crate::pairing_code::{PairingCode, PSK_SIZE};
 use crate::protocol::{
@@ -366,13 +366,15 @@ async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S, expected: u16) -> UsbI
     let unsupported = || {
         // The kernel's usbipd hangs up on requests it does not know.
         let message = "the server does not know this request; it is not AnyPlug, or too old";
-        UsbIpError::from(ErrorKind::NotSupported(message.into()))
+        ErrorKind::NotSupported(message.into())
     };
     let mut header = [0u8; OpCommon::SIZE];
-    stream.read_exact(&mut header).await.map_err(|_| unsupported())?;
+    let read = stream.read_exact(&mut header).await;
+    // Or the server is just being restarted.
+    read.map_err(|_| UsbIpError::new(unsupported(), ErrorCategory::Transient))?;
     let header = OpCommon::read_from_bytes(&header).expect("buffer has the exact size");
     if header.code.get() != expected {
-        return Err(unsupported());
+        return Err(unsupported().into());
     }
     Ok(header.status.get())
 }
@@ -548,6 +550,10 @@ impl<W> SecureWriter<W> {
         Self { inner, key, buf: Vec::new() }
     }
 
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
     /// Stop encrypting.
     pub fn into_inner(self) -> W {
         self.inner
@@ -591,6 +597,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for WireReader<R> {
     }
 }
 
+impl<R> WireReader<R> {
+    /// End encryption after the operation phase, see [`Mode::Plain`].
+    pub fn into_plain(self) -> UsbIpResult<Self> {
+        match self {
+            Self::Plain(inner) => Ok(Self::Plain(inner)),
+            Self::Secure(reader) => reader.into_inner().map(Self::Plain),
+        }
+    }
+}
+
 /// Write half of a connection that may or may not be encrypted.
 pub enum WireWriter<W> {
     Plain(W),
@@ -598,6 +614,14 @@ pub enum WireWriter<W> {
 }
 
 impl<W> WireWriter<W> {
+    /// End encryption after the operation phase, see [`Mode::Plain`].
+    pub fn into_plain(self) -> Self {
+        match self {
+            Self::Plain(inner) => Self::Plain(inner),
+            Self::Secure(writer) => Self::Plain(writer.into_inner()),
+        }
+    }
+
     pub fn is_encrypted(&self) -> bool {
         matches!(self, Self::Secure(_))
     }

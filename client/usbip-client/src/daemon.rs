@@ -34,7 +34,7 @@ use tracing::{error, info};
 use usbip_core::address::ServerAddr;
 use usbip_core::error::*;
 
-use crate::client::{Client, ClientConfig};
+use crate::client::{Client, ClientConfig, Security};
 use crate::imported::{ImportStatus, Monitor};
 
 // ── Configuration ────────────────────────────────────────────────────────
@@ -57,9 +57,13 @@ pub struct ConnectionConfig {
     pub server: ServerAddr,
     /// USB bus ID to import.
     pub busid: String,
-    /// Use an encrypted tunnel (AnyPlug servers only).
+    /// Only connect if the server is paired. Paired servers are encrypted
+    /// anyway.
     #[serde(default)]
     pub encrypt: bool,
+    /// Do not encrypt the USB data of a paired server.
+    #[serde(default)]
+    pub plaintext: bool,
 }
 
 fn default_socket_path() -> PathBuf {
@@ -130,6 +134,8 @@ pub enum DaemonCommand {
         busid: String,
         #[serde(default)]
         encrypt: bool,
+        #[serde(default)]
+        plaintext: bool,
     },
     /// Disconnect an imported device.
     Disconnect { busid: String },
@@ -198,7 +204,8 @@ impl Shared {
         {
             return Ok(false);
         }
-        let client = self.client.with_encryption(config.encrypt);
+        let client =
+            self.client.with_security(Security::from_flags(config.encrypt, config.plaintext));
         let monitor = client.maintain_device(config.server.clone(), &config.busid).await?;
         info!("Managing {} from {}", config.busid, config.server);
         connections.push(ManagedConnection { config, monitor });
@@ -376,8 +383,8 @@ async fn handle_command(cmd: DaemonCommand, shared: &Shared) -> DaemonResponse {
         return DaemonResponse::error("the daemon is shutting down".into());
     }
     match cmd {
-        DaemonCommand::Connect { server, busid, encrypt } => {
-            connect(ConnectionConfig { server, busid, encrypt }, shared).await
+        DaemonCommand::Connect { server, busid, encrypt, plaintext } => {
+            connect(ConnectionConfig { server, busid, encrypt, plaintext }, shared).await
         },
 
         DaemonCommand::Disconnect { busid } => {

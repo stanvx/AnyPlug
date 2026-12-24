@@ -1,13 +1,17 @@
 //! USB/IP Server — CLI entry point.
 
+use std::time::Duration;
+
 use clap::{Parser, Subcommand};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 use usbip_core::address::listen;
 use usbip_core::error::UsbIpResult;
+use usbip_core::keyring::{Keyring, Role};
 use usbip_core::tailscale;
+use usbip_server::api_access::{self, ApiOptions};
 use usbip_server::usb_backend::{make_test_entry, FakeBackend};
-use usbip_server::{metrics, BandwidthLimit, Server, ServerConfig};
+use usbip_server::{metrics, pairing_cli, BandwidthLimit, Server, ServerConfig};
 
 #[derive(Parser, Debug, Clone, PartialEq)]
 #[command(name = "usbip-server")]
@@ -48,17 +52,42 @@ pub struct Cli {
     #[arg(long, value_parser = parse_vid_pid)]
     pub allow: Vec<(u16, u16)>,
 
-    /// Acknowledge that clients can import devices without being confirmed.
-    /// Confirmation is not implemented; without this flag the server only logs
-    /// a warning about it
+    /// Let anybody who can reach the port use the devices, without pairing and
+    /// without encryption. Needed for clients that cannot pair, such as the
+    /// kernel's own usbip tool
     #[arg(long)]
+    pub allow_unpaired: bool,
+
+    /// Old name of --allow-unpaired
+    #[arg(long, hide = true)]
     pub no_confirm: bool,
 
-    /// Refuse clients that do not use an encrypted tunnel (AES-256-GCM).
-    /// Such clients need `usbip-client --encrypt`; the kernel's own usbip tool
-    /// cannot connect. Peers are not authenticated
+    /// Let paired clients leave the USB data unencrypted if they ask for it
+    /// (`usbip-client --plaintext`), which saves a little latency. Only for
+    /// networks that protect the traffic themselves, such as Tailscale
+    #[arg(long, conflicts_with = "encrypt")]
+    pub allow_plaintext: bool,
+
+    /// Refuse every client that is not paired and encrypted, whatever the other
+    /// options say
     #[arg(long)]
     pub encrypt: bool,
+
+    /// Address for the REST API. Whoever has its token can control this
+    /// server, and the connection is not encrypted, so put a TLS proxy in front
+    /// before opening it to a network
+    #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1")]
+    pub api_bind: String,
+
+    /// Host name under which browsers may use the REST API, besides localhost,
+    /// the name of this computer, and IP addresses (repeatable)
+    #[arg(long, value_name = "NAME")]
+    pub api_allow_host: Vec<String>,
+
+    /// Web site that may use the REST API, such as the web console at
+    /// http://localhost:3000 (repeatable)
+    #[arg(long, value_name = "ORIGIN")]
+    pub api_allow_origin: Vec<String>,
 
     /// Prometheus metrics port (if set, serves /metrics on this port)
     #[arg(long)]
@@ -81,6 +110,25 @@ impl Default for Cli {
 pub enum Commands {
     /// List exportable USB devices
     List,
+    /// Show a code with which another computer can pair with this server
+    Pair {
+        /// Time until the code expires
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
+        minutes: u64,
+    },
+    /// List the paired clients
+    Clients,
+    /// Remove a paired client and end its sessions
+    Revoke {
+        /// Name or fingerprint from the list
+        client: String,
+    },
+    /// Print the token for the REST API and the web console
+    Token {
+        /// Replace the token, so that the old one stops working
+        #[arg(long)]
+        renew: bool,
+    },
 }
 
 fn parse_vid_pid(s: &str) -> Result<(u16, u16), String> {
@@ -223,14 +271,50 @@ fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>
     })
 }
 
+/// The commands that change who may connect.
+async fn manage(command: &Commands) -> UsbIpResult<()> {
+    let keyring = Keyring::open(None)?;
+    match command {
+        Commands::Pair { minutes } => {
+            let signal = termination_signal()?;
+            tokio::select! {
+                paired = pairing_cli::pair(&keyring, Duration::from_secs(minutes * 60)) => paired,
+                _ = signal => Ok(()),
+            }
+        },
+        Commands::Clients => pairing_cli::list(&keyring, Role::Client),
+        Commands::Revoke { client } => pairing_cli::revoke(&keyring, Role::Client, client),
+        Commands::Token { renew } => {
+            println!("{}", api_access::token(keyring.state(), *renew)?);
+            Ok(())
+        },
+        Commands::List => Ok(()),
+    }
+}
+
 #[tokio::main]
-async fn main() -> UsbIpResult<()> {
+async fn main() {
+    if let Err(e) = run().await {
+        tracing::debug!(correlation_id = %e.correlation_id(), category = %e.category(), "failed");
+        eprintln!("Error: {}", e.kind());
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> UsbIpResult<()> {
     tracing_subscriber::registry()
         .with(fmt::layer())
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
     let cli = Cli::parse();
+    match &cli.command {
+        None | Some(Commands::List) => {},
+        Some(command) => return manage(command).await,
+    }
+    if cli.no_confirm {
+        tracing::warn!("--no-confirm is deprecated, use --allow-unpaired");
+    }
 
     // Resolve --bind-iface (if set) to a single IP. The same address
     // drives both the USB/IP wire port and the REST API port, so the
@@ -246,8 +330,10 @@ async fn main() -> UsbIpResult<()> {
         bind_address,
         port: cli.port,
         allowed_vid_pid: cli.allow,
-        require_confirmation: !cli.no_confirm,
+        require_pairing: !(cli.allow_unpaired || cli.no_confirm),
+        allow_plaintext: cli.allow_plaintext,
         encryption_enabled: cli.encrypt,
+        state_dir: None,
         tcp_nodelay: true,
         max_bandwidth: BandwidthLimit::unlimited(),
         per_client_bandwidth: None,
@@ -283,7 +369,7 @@ async fn main() -> UsbIpResult<()> {
     }
 
     match cli.command {
-        Some(Commands::List) => {
+        Some(_) => {
             let devices = server.exportable_devices().await;
             println!("Exportable USB devices:");
             for dev in devices {
@@ -301,7 +387,15 @@ async fn main() -> UsbIpResult<()> {
             let signal = termination_signal()?;
             let serve = async {
                 match cli.api_port {
-                    Some(api_port) => server.run_with_api(api_port).await,
+                    Some(port) => {
+                        let options = ApiOptions {
+                            bind_address: cli.api_bind,
+                            port,
+                            allowed_hosts: cli.api_allow_host,
+                            allowed_origins: cli.api_allow_origin,
+                        };
+                        server.run_with_api(options).await
+                    },
                     None => server.run().await,
                 }
             };
@@ -352,6 +446,15 @@ mod tests {
         // `--bind-iface en0` → bind_iface is Some("en0"); bind stays at default.
         let cli = Cli::parse_from(["usbip-server", "--bind-iface", "en0"]);
         assert_eq!(cli.bind_iface.as_deref(), Some("en0"));
+    }
+
+    #[test]
+    fn unpaired_clients_need_a_flag() {
+        let cli = Cli::parse_from(["usbip-server"]);
+        assert!(!cli.allow_unpaired && !cli.no_confirm && !cli.allow_plaintext);
+        assert_eq!(cli.api_bind, "127.0.0.1");
+        assert!(Cli::parse_from(["usbip-server", "--no-confirm"]).no_confirm);
+        assert!(Cli::try_parse_from(["usbip-server", "--encrypt", "--allow-plaintext"]).is_err());
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Runs a server with fake USB devices on a loopback port.
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
+pub mod kernel;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use zerocopy::FromBytes;
 
+use usbip_core::keyring::Keyring;
 use usbip_core::protocol::{encode_import_request, OpCommon, UsbIpDeviceEntry, OP_REP_IMPORT};
 use usbip_core::urb::{CmdSubmit, CmdUnlink, RetSubmit, RetUnlink, UrbHeader};
 use usbip_core::wire::{encode_submit, Reply, ReplyReader};
@@ -24,28 +28,44 @@ pub const DESCRIPTOR: [u8; 18] =
 pub struct TestServer {
     pub server: Arc<Server>,
     pub addr: SocketAddr,
+    pub state: tempfile::TempDir,
     task: JoinHandle<()>,
 }
 
 impl TestServer {
     pub async fn start(config: ServerConfig, backend: FakeBackend) -> Self {
-        let config = ServerConfig { bind_address: "127.0.0.1".into(), ..config };
+        let state = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            bind_address: "127.0.0.1".into(),
+            state_dir: Some(state.path().into()),
+            ..config
+        };
         let server = Arc::new(Server::with_backend(config, Box::new(backend)).await.unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let running = server.clone();
         let task = tokio::spawn(async move { running.serve(listener).await.unwrap() });
-        Self { server, addr, task }
+        Self { server, addr, state, task }
     }
 
     pub async fn with_devices(devices: &[FakeDevice]) -> Self {
-        Self::start(ServerConfig::default(), FakeBackend::with_devices(devices.to_vec())).await
+        Self::start(open_to_all(), FakeBackend::with_devices(devices.to_vec())).await
+    }
+
+    /// The keys of the server, as the command line tools see them.
+    pub fn keyring(&self) -> Keyring {
+        Keyring::open(Some(self.state.path())).unwrap()
     }
 
     pub async fn stop(self) {
         self.server.shutdown();
         within(self.task).await.unwrap();
     }
+}
+
+/// Lets clients in that are not paired.
+pub fn open_to_all() -> ServerConfig {
+    ServerConfig { require_pairing: false, ..ServerConfig::default() }
 }
 
 pub fn device(busid: &str) -> FakeDevice {

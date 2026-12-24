@@ -3,8 +3,11 @@
 //! Serves administrative endpoints on a configurable port (default: 3241)
 //! alongside or separately from the USB/IP TCP port.
 //!
+//! All requests except `/api/health` need a token, see [`crate::api_access`].
+//!
 //! ## Endpoints
 //!
+//! - `GET  /api/health`     — whether the server runs, and nothing else
 //! - `GET  /api/status`     — server uptime, connections, URB throughput, error count
 //! - `GET  /api/devices`    — exported devices with VID, PID, status, connected client
 //! - `GET  /api/config`     — server configuration (secrets redacted)
@@ -34,7 +37,6 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::spawn_blocking;
-use tower_http::cors::CorsLayer;
 use tracing::info;
 use utoipa::ToSchema;
 
@@ -44,6 +46,7 @@ use usbip_core::protocol::UsbIpDeviceEntry;
 use usbip_core::tailscale::{self, PeerPath};
 use usbip_core::USBIP_PORT;
 
+use crate::api_access::{ApiAccess, EVENTS_PROTOCOL, HEALTH_PATH};
 use crate::exports::ExportRegistry;
 
 /// Capacity of the latency broadcast channel. Sized so a slow WS client
@@ -231,8 +234,11 @@ pub(crate) struct ApiErrorResponse {
 /// Build the API router with all endpoints. Takes `Arc<AppState>` so
 /// callers can construct the state once and reuse the router across
 /// many requests (axum's `Router` is cheap to clone when sharing state).
-pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+///
+/// `access` applies to all of them.
+pub fn build_router(state: Arc<AppState>, access: ApiAccess) -> Router {
+    let router = Router::new()
+        .route(HEALTH_PATH, get(get_health))
         .route("/api/status", get(get_status))
         .route("/api/devices", get(get_devices))
         .route("/api/config", get(get_config))
@@ -242,14 +248,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/disconnect", post(post_disconnect))
         .route("/api/events", get(ws_events))
         .route("/api/openapi.json", get(get_openapi))
-        .layer(CorsLayer::permissive())
-        // Added after the CORS layer, so it does not apply: other web sites
-        // must not read who is in the tailnet.
         .route("/api/scan/tailscale", post(post_scan_tailscale))
-        .with_state(state)
+        .with_state(state);
+    access.protect(router)
 }
 
 // ── Handlers ───────────────────────────────────────────────────────
+
+/// `GET /api/health` — for load balancers and container health checks.
+async fn get_health() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok" }))
+}
 
 /// `GET /api/status` — server health and metrics.
 #[utoipa::path(
@@ -334,6 +343,21 @@ fn validate_port(value: &serde_json::Value, field: &str) -> Result<u16, UsbIpErr
     Ok(port as u16)
 }
 
+/// An IP address, or a host name of letters, digits, hyphens and dots.
+fn is_host(text: &str) -> bool {
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    text.parse::<std::net::IpAddr>().is_ok()
+        || (text.len() <= 253
+            && text.split('.').all(label)
+            // Otherwise a mistyped address would pass.
+            && text.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
 /// `PUT /api/config` — update and persist the server configuration.
 async fn put_config(
     State(state): State<Arc<AppState>>,
@@ -353,8 +377,16 @@ async fn put_config(
             Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
         }
     }
-    if let Some(b) = req.bind_address {
-        new_config.bind_address = b;
+    if new_config.port == new_config.api_port {
+        let err = ErrorKind::Protocol("port and api_port must differ".into()).into();
+        return error_response(StatusCode::BAD_REQUEST, &err);
+    }
+    if let Some(address) = req.bind_address {
+        if !is_host(&address) {
+            let err = ErrorKind::Protocol("bind_address must be an IP address or host name".into());
+            return error_response(StatusCode::BAD_REQUEST, &err.into());
+        }
+        new_config.bind_address = address;
     }
     if let Some(e) = req.encryption_enabled {
         new_config.encryption_enabled = e;
@@ -598,7 +630,7 @@ async fn post_disconnect(
 
 /// `WS /api/events` — WebSocket event stream.
 async fn ws_events(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+    ws.protocols([EVENTS_PROTOCOL]).on_upgrade(move |socket| handle_ws(socket, state))
 }
 
 async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {

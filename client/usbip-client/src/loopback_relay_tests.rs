@@ -1,6 +1,9 @@
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
-use usbip_core::secure::{client_handshake, server_handshake, SecureReader};
+use usbip_core::keyring::Identity;
+use usbip_core::secure::{
+    client_session, server_session, Mode, SecureReader, SecureWriter, Verdict, WireReader,
+};
 use zerocopy::FromZeros;
 
 use super::*;
@@ -12,13 +15,17 @@ async fn start() -> (RemoteDevice, ServerEnd, JoinHandle<UsbIpResult<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (mut server, _) = listener.accept().await.unwrap();
-    let (client_keys, server_keys) = tokio::join!(client_handshake(&mut client), async {
+    let (us, them) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let session = client_session(&mut client, &us, Mode::Encrypted, |_| Ok(()));
+    let (client_keys, server_keys) = tokio::join!(session, async {
         // The server reads the request header to tell the protocols apart.
         server.read_exact(&mut [0u8; 8]).await.unwrap();
-        server_handshake(&mut server).await
+        server_session(&mut server, &them, |_, _| Ok(Verdict::Accepted)).await
     });
     let (read, write) = client.into_split();
     let (from_server, to_server) = client_keys.unwrap().wrap(read, write);
+    let from_server = WireReader::Secure(Box::new(from_server));
+    let to_server = WireWriter::Secure(Box::new(to_server));
     let (read, write) = server.into_split();
 
     let mut entry = UsbIpDeviceEntry::new_zeroed();
@@ -28,7 +35,7 @@ async fn start() -> (RemoteDevice, ServerEnd, JoinHandle<UsbIpResult<()>>) {
     let relay = LoopbackRelay::bind(&entry).await.unwrap();
     let address = relay.address().clone();
     let task = tokio::spawn(relay.run(from_server, to_server));
-    (address, server_keys.unwrap().wrap(read, write), task)
+    (address, server_keys.unwrap().0.wrap(read, write), task)
 }
 
 async fn connect(address: &RemoteDevice) -> TcpStream {

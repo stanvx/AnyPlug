@@ -3,18 +3,21 @@
 //! ```text
 //! serve()
 //!   ├─ accept loop, one thread per connection
-//!   │    ├─ optional encrypted tunnel (OP_REQ_SECURE)
+//!   │    ├─ OP_REQ_PAIR    -> remember the key of a new client, close
+//!   │    ├─ OP_REQ_SESSION -> authenticated and encrypted from here on
 //!   │    ├─ OP_REQ_DEVLIST -> OP_REP_DEVLIST, close
 //!   │    └─ OP_REQ_IMPORT  -> OP_REP_IMPORT, then the URB phase (session.rs)
 //!   └─ hotplug task: ends sessions of detached devices, refreshes mDNS
 //! ```
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::future::{BoxFuture, FutureExt};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::{spawn_blocking, JoinSet};
@@ -25,16 +28,20 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use usbip_core::address::listen;
 use usbip_core::error::{ErrorKind, UsbErrorCode, UsbIpError, UsbIpResult};
+use usbip_core::keyring::{Keyring, PairingRefusal, PublicKey, Role};
 use usbip_core::net::{clear_low_latency, configure_tcp};
 use usbip_core::protocol::{
     encode_devlist_reply, encode_import_reply, parse_busid_field, ExportedDevice, OpCommon,
-    UsbIpDeviceEntry, BUSID_SIZE, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST, OP_REQ_IMPORT,
-    OP_REQ_SECURE, STATUS_ST_DEV_BUSY, STATUS_ST_DEV_ERR, STATUS_ST_NA, STATUS_ST_NODEV,
+    UsbIpDeviceEntry, BUSID_SIZE, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REP_LEGACY_SECURE,
+    OP_REQ_DEVLIST, OP_REQ_IMPORT, OP_REQ_LEGACY_SECURE, OP_REQ_PAIR, OP_REQ_SESSION,
+    STATUS_ST_DEV_BUSY, STATUS_ST_DEV_ERR, STATUS_ST_NA, STATUS_ST_NODEV,
 };
-use usbip_core::secure::{server_handshake, WireReader, WireWriter};
+use usbip_core::secure::{server_pair, server_session, Mode, Verdict, WireReader, WireWriter};
+use usbip_core::state::StateDir;
 use usbip_core::USBIP_VERSION;
 
 use crate::api;
+use crate::api_access::{self, ApiAccess, ApiOptions};
 use crate::bandwidth::BandwidthLimit;
 use crate::discovery::{MdnsAdvertiser, MdnsBrowserImpl};
 use crate::exports::{ExportGuard, ExportRegistry};
@@ -48,6 +55,8 @@ use crate::usb_backend::{UsbBackend, UsbSession};
 
 /// Time a client has to complete the operation phase.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How soon a revocation ends sessions that are already open.
+const REVOCATION_INTERVAL: Duration = Duration::from_secs(1);
 /// Time sessions have to release their devices when the server stops.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once; further ones wait in the listen backlog.
@@ -61,12 +70,17 @@ pub struct ServerConfig {
     pub port: u16,
     /// VID:PID pairs that may be listed and imported. Empty allows all.
     pub allowed_vid_pid: Vec<(u16, u16)>,
-    /// Not enforced: there is no confirmation prompt yet. The server logs a
-    /// warning when this is set.
-    pub require_confirmation: bool,
-    /// Refuse clients that do not open an encrypted tunnel. Clients may use
-    /// one either way.
+    /// Only serve clients that were paired with this server. If false, anybody
+    /// who can reach the port can use the devices, and their traffic is not
+    /// encrypted unless they are paired. The kernel's own `usbip` client needs
+    /// that.
+    pub require_pairing: bool,
+    /// Let paired clients leave the URBs unencrypted, see [`Mode::Plain`].
+    pub allow_plaintext: bool,
+    /// Refuse everything that is not encrypted. Overrides both of the above.
     pub encryption_enabled: bool,
+    /// Where the keys are, by default [`usbip_core::state::default_path`].
+    pub state_dir: Option<PathBuf>,
     pub tcp_nodelay: bool,
     /// Global default bandwidth limit (0 = unlimited).
     pub max_bandwidth: BandwidthLimit,
@@ -80,12 +94,24 @@ impl Default for ServerConfig {
             bind_address: "::".into(),
             port: 3240,
             allowed_vid_pid: Vec::new(),
-            require_confirmation: true,
+            require_pairing: true,
+            allow_plaintext: false,
             encryption_enabled: false,
+            state_dir: None,
             tcp_nodelay: true,
             max_bandwidth: BandwidthLimit::unlimited(),
             per_client_bandwidth: None,
         }
+    }
+}
+
+impl ServerConfig {
+    pub fn accepts_unpaired(&self) -> bool {
+        !self.require_pairing && !self.encryption_enabled
+    }
+
+    fn accepts_plaintext(&self) -> bool {
+        self.allow_plaintext && !self.encryption_enabled
     }
 }
 
@@ -96,6 +122,8 @@ pub struct Server {
     pub exports: Arc<ExportRegistry>,
     pub mdns: Option<Arc<MdnsAdvertiser>>,
     pub config: ServerConfig,
+    /// Missing only if unpaired clients are accepted anyway.
+    keyring: Option<Keyring>,
     hotplug: Mutex<Option<HotplugMonitor>>,
     shutdown: CancellationToken,
 }
@@ -115,6 +143,14 @@ impl Server {
     }
 
     fn with_manager(config: ServerConfig, usb: UsbDeviceManager) -> UsbIpResult<Self> {
+        let keyring = match Keyring::open(config.state_dir.as_deref()) {
+            Ok(keyring) => Some(keyring),
+            Err(e) if config.accepts_unpaired() => {
+                warn!("clients cannot pair: {}", e.kind());
+                None
+            },
+            Err(e) => return Err(e),
+        };
         let hotplug = usb.hotplug_source().map(HotplugMonitor::new).transpose()?;
         let usb = usb.with_allowlist(config.allowed_vid_pid.clone());
         let mdns = MdnsAdvertiser::new(&config.bind_address, config.port)
@@ -126,6 +162,7 @@ impl Server {
             exports: ExportRegistry::new(),
             mdns,
             config,
+            keyring,
             hotplug: Mutex::new(hotplug),
             shutdown: CancellationToken::new(),
         })
@@ -136,12 +173,22 @@ impl Server {
         self.serve(self.bind().await?).await
     }
 
-    /// Run the USB/IP server together with the REST API on `api_port`.
-    pub async fn run_with_api(&self, api_port: u16) -> UsbIpResult<()> {
+    /// Run the USB/IP server together with the REST API.
+    pub async fn run_with_api(&self, options: ApiOptions) -> UsbIpResult<()> {
         let listener = self.bind().await?;
-        let api_listener = listen(&self.config.bind_address, api_port).await?;
-        info!("REST API listening on {}", api_listener.local_addr()?);
-        let router = api::build_router(Arc::new(self.app_state(api_port)));
+        let state = StateDir::open(self.config.state_dir.as_deref())?;
+        let token = api_access::token(&state, false)?;
+        let access = ApiAccess::new(token, &options.allowed_hosts, &options.allowed_origins)?;
+        let api_listener = listen(&options.bind_address, options.port).await?;
+        let address = api_listener.local_addr()?;
+        info!("REST API listening on {address}; \"usbip-server token\" prints the token for it");
+        if !address.ip().to_canonical().is_loopback() {
+            warn!(
+                "the REST API can be reached over the network, and its token is sent \
+                 unencrypted; use a TLS proxy or a VPN"
+            );
+        }
+        let router = api::build_router(Arc::new(self.app_state(options.port)), access);
         let api = tokio::spawn(async move {
             if let Err(e) = axum::serve(api_listener, router).await {
                 warn!("API server error: {e}");
@@ -165,17 +212,21 @@ impl Server {
     /// Serve clients from `listener` until [`Self::shutdown`].
     pub async fn serve(&self, listener: TcpListener) -> UsbIpResult<()> {
         info!("USB/IP server listening on {}", listener.local_addr()?);
-        if self.config.require_confirmation {
+        let _lock = self.keyring.as_ref().map(Keyring::announce_server).transpose()?;
+        if self.config.accepts_unpaired() {
             warn!(
-                "connection confirmation is not implemented: any client that can reach this \
-                 port may import {}. Use --allow and --bind to restrict access, and \
-                 --no-confirm to silence this warning",
+                "ANYONE who can reach this port can use {}: read what is typed on keyboards, \
+                 and read and change drives. Pair the clients and leave out --allow-unpaired, \
+                 or limit access with --allow and --bind",
                 if self.config.allowed_vid_pid.is_empty() {
                     "every USB device"
                 } else {
                     "the allowed devices"
                 }
             );
+        } else if let Some(keyring) = &self.keyring {
+            let clients = keyring.peers(Role::Client)?.len();
+            info!(clients, "only paired clients are served; \"pair\" adds one");
         }
         self.advertise().await;
 
@@ -185,6 +236,7 @@ impl Server {
             _ = self.shutdown.cancelled() => {},
             _ = self.accept_loop(&listener, &mut clients) => {},
             _ = self.hotplug_loop(hotplug) => {},
+            _ = self.revocation_loop() => {},
         }
         drop(listener);
 
@@ -256,6 +308,7 @@ impl Server {
             usb: self.usb.clone(),
             exports: self.exports.clone(),
             config: self.config.clone(),
+            keyring: self.keyring.clone(),
             shutdown: self.shutdown.clone(),
         };
         let span = info_span!("client", %peer, correlation_id = %Uuid::now_v7());
@@ -275,6 +328,23 @@ impl Server {
             }
             .instrument(span)
             .boxed()
+        }
+    }
+
+    /// End sessions of clients that are revoked meanwhile, which is done by
+    /// another process. Never returns.
+    async fn revocation_loop(&self) {
+        let Some(keyring) = &self.keyring else { return std::future::pending().await };
+        loop {
+            tokio::time::sleep(REVOCATION_INTERVAL).await;
+            if self.exports.is_empty() {
+                continue;
+            }
+            // An unreadable file is no reason to end anything.
+            let Ok(clients) = keyring.peers(Role::Client) else { continue };
+            for export in self.exports.end_unpaired(|key| clients.iter().any(|c| c.key == *key)) {
+                warn!(peer = %export.peer, "ending session: the client was revoked");
+            }
         }
     }
 
@@ -339,14 +409,14 @@ impl Server {
         config.bind_address = self.config.bind_address.clone();
         config.port = self.config.port;
         config.api_port = api_port;
-        config.encryption_enabled = self.config.encryption_enabled;
+        config.encryption_enabled = !self.config.accepts_unpaired();
         api::AppState {
             start_time: std::time::Instant::now(),
             exports: self.exports.clone(),
             imports: Arc::default(),
             device_lister: self.usb.clone(),
             mdns_browser,
-            remote_importer: build_remote_importer(),
+            remote_importer: build_remote_importer(self.config.state_dir.clone()),
             config: Arc::new(tokio::sync::RwLock::new(config)),
             latency_tx: api::new_latency_sender(),
         }
@@ -360,7 +430,18 @@ struct Connection {
     usb: Arc<UsbDeviceManager>,
     exports: Arc<ExportRegistry>,
     config: ServerConfig,
+    keyring: Option<Keyring>,
     shutdown: CancellationToken,
+}
+
+/// Who a client is, once that is settled.
+#[derive(Clone, Copy)]
+struct Client {
+    peer: SocketAddr,
+    /// Proven key of a paired client.
+    key: Option<PublicKey>,
+    /// Encryption ends after the operation phase.
+    plain_urbs: bool,
 }
 
 /// A client request from the operation phase.
@@ -368,6 +449,9 @@ enum Request {
     DeviceList,
     Import(String),
 }
+
+/// A connection whose client may be served.
+type Opened = (WireReader<BufReader<OwnedReadHalf>>, WireWriter<OwnedWriteHalf>, Request, Client);
 
 /// An open device together with its reservation.
 ///
@@ -385,47 +469,16 @@ impl Drop for ActiveExport {
 }
 
 impl Connection {
-    async fn handle(self, mut stream: TcpStream, peer: SocketAddr) -> UsbIpResult<()> {
+    async fn handle(self, stream: TcpStream, peer: SocketAddr) -> UsbIpResult<()> {
         configure_tcp(&stream, self.config.tcp_nodelay)?;
 
-        let opening = async {
-            let mut op = read_op(&mut stream).await?;
-            let keys = if op.code.get() == OP_REQ_SECURE {
-                Some(server_handshake(&mut stream).await?)
-            } else {
-                None
-            };
-            let encrypted = keys.is_some();
-            let (read, write) = stream.into_split();
-            let read = BufReader::with_capacity(16 * 1024, read);
-            let (mut reader, writer) = match keys {
-                Some(keys) => {
-                    let (reader, writer) = keys.wrap(read, write);
-                    (WireReader::Secure(Box::new(reader)), WireWriter::Secure(Box::new(writer)))
-                },
-                None => (WireReader::Plain(read), WireWriter::Plain(write)),
-            };
-            if encrypted {
-                op = read_op(&mut reader).await?;
-            }
-            let request = read_request(&mut reader, op.code.get()).await?;
-            Ok::<_, UsbIpError>((reader, writer, request, encrypted))
-        };
-        let (reader, mut writer, request, encrypted) = tokio::select! {
+        let opened = tokio::select! {
             _ = self.shutdown.cancelled() => return Ok(()),
-            opened = tokio::time::timeout(HANDSHAKE_TIMEOUT, opening) => {
+            opened = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.open(stream, peer)) => {
                 opened.map_err(|_| UsbIpError::from(ErrorKind::Timeout))??
             },
         };
-
-        if self.config.encryption_enabled && !encrypted {
-            warn!("refused unencrypted client; it has to connect with --encrypt");
-            let code = match request {
-                Request::DeviceList => OP_REP_DEVLIST,
-                Request::Import(_) => OP_REP_IMPORT,
-            };
-            return writer.write_all(OpCommon::with_status(code, STATUS_ST_NA).as_bytes()).await;
-        }
+        let Some((reader, mut writer, request, client)) = opened else { return Ok(()) };
 
         match request {
             Request::DeviceList => {
@@ -434,15 +487,75 @@ impl Connection {
                 debug!("sending device list: {} devices", devices.len());
                 writer.write_all(&encode_devlist_reply(&devices)).await
             },
-            Request::Import(busid) => self.import(&busid, peer, reader, writer).await,
+            Request::Import(busid) => self.import(&busid, client, reader, writer).await,
+        }
+    }
+
+    /// The operation phase up to and including the request. Returns nothing if
+    /// the client was refused, or only wanted to pair.
+    async fn open(&self, mut stream: TcpStream, peer: SocketAddr) -> UsbIpResult<Option<Opened>> {
+        let op = read_op(&mut stream).await?;
+        match (op.code.get(), &self.keyring) {
+            (OP_REQ_PAIR, Some(keyring)) => {
+                pair(&mut stream, keyring).await?;
+                Ok(None)
+            },
+            (OP_REQ_SESSION, Some(keyring)) => {
+                let decide = |key: &PublicKey, mode| {
+                    Ok(match keyring.find(Role::Client, key)? {
+                        None => Verdict::NotPaired,
+                        Some(_) if mode == Mode::Plain && !self.config.accepts_plaintext() => {
+                            Verdict::PlainNotAllowed
+                        },
+                        Some(client) => {
+                            debug!(name = %client.name, "paired client");
+                            Verdict::Accepted
+                        },
+                    })
+                };
+                let (keys, key, mode) =
+                    server_session(&mut stream, keyring.identity(), decide).await?;
+                let (read, write) = stream.into_split();
+                let (reader, writer) = keys.wrap(buffered(read), write);
+                let mut reader = WireReader::Secure(Box::new(reader));
+                let writer = WireWriter::Secure(Box::new(writer));
+                let op = read_op(&mut reader).await?;
+                let request = read_request(&mut reader, op.code.get()).await?;
+                let client = Client { peer, key: Some(key), plain_urbs: mode == Mode::Plain };
+                Ok(Some((reader, writer, request, client)))
+            },
+            (OP_REQ_LEGACY_SECURE, _) => {
+                warn!("refused an old AnyPlug client; update it and pair it");
+                let reply = OpCommon::with_status(OP_REP_LEGACY_SECURE, STATUS_ST_NA);
+                Ok(stream.write_all(reply.as_bytes()).await.map(|()| None)?)
+            },
+            (code, _) => {
+                let request = read_request(&mut stream, code).await?;
+                if !self.config.accepts_unpaired() {
+                    warn!(
+                        "refused a client that is not paired; pair it with \"usbip-server pair\", \
+                         or use --allow-unpaired for clients that cannot, such as the kernel's usbip"
+                    );
+                    let code = match request {
+                        Request::DeviceList => OP_REP_DEVLIST,
+                        Request::Import(_) => OP_REP_IMPORT,
+                    };
+                    let reply = OpCommon::with_status(code, STATUS_ST_NA);
+                    return Ok(stream.write_all(reply.as_bytes()).await.map(|()| None)?);
+                }
+                let (read, write) = stream.into_split();
+                let client = Client { peer, key: None, plain_urbs: true };
+                let reader = WireReader::Plain(buffered(read));
+                Ok(Some((reader, WireWriter::Plain(write), request, client)))
+            },
         }
     }
 
     async fn import<R, W>(
         &self,
         busid: &str,
-        peer: SocketAddr,
-        reader: R,
+        client: Client,
+        mut reader: WireReader<R>,
         mut writer: WireWriter<W>,
     ) -> UsbIpResult<()>
     where
@@ -450,7 +563,7 @@ impl Connection {
         W: AsyncWrite + WireSink + AsRef<TcpStream> + Unpin,
     {
         let cancel = self.shutdown.child_token();
-        let (export, device) = match self.open_export(busid, peer, cancel.clone()).await {
+        let (export, device) = match self.open_export(busid, client, cancel.clone()).await {
             Ok(opened) => opened,
             Err((status, e)) => {
                 warn!(%busid, status, "import refused: {e}");
@@ -462,14 +575,19 @@ impl Connection {
             // Bulk data does not belong in the voice queue of a Wi-Fi network.
             clear_low_latency(writer.get_ref().as_ref());
         }
-        info!(%busid, encrypted = writer.is_encrypted(), "device imported");
+        info!(%busid, paired = client.key.is_some(), encrypted = !client.plain_urbs, "device imported");
 
         let bandwidth =
             self.config.per_client_bandwidth.unwrap_or(self.config.max_bandwidth).into_bucket();
-        let result = match writer.write_all(&encode_import_reply(&device.entry)).await {
-            Ok(()) => session::run(reader, writer, export.usb.clone(), cancel, bandwidth).await,
-            Err(e) => Err(e),
-        };
+        let result = async {
+            writer.write_all(&encode_import_reply(&device.entry)).await?;
+            if client.plain_urbs {
+                reader = reader.into_plain()?;
+                writer = writer.into_plain();
+            }
+            session::run(reader, writer, export.usb.clone(), cancel, bandwidth).await
+        }
+        .await;
 
         // Closing waits for cancelled transfers and talks to the device.
         let closed = blocking(move || drop(export)).await;
@@ -485,7 +603,7 @@ impl Connection {
     async fn open_export(
         &self,
         busid: &str,
-        peer: SocketAddr,
+        client: Client,
         cancel: CancellationToken,
     ) -> Result<(ActiveExport, ExportedDevice), (u32, UsbIpError)> {
         let usb = self.usb.clone();
@@ -495,15 +613,44 @@ impl Connection {
             let device = usb.find(&busid).ok_or_else(|| {
                 (STATUS_ST_NODEV, UsbIpError::from(ErrorKind::DeviceNotFound(busid.clone())))
             })?;
-            let guard = exports.reserve(peer, device.entry.clone(), cancel).ok_or_else(|| {
-                (STATUS_ST_DEV_BUSY, UsbIpError::from(ErrorKind::DeviceBusy(busid.clone())))
-            })?;
+            let guard = exports
+                .reserve_for(client.peer, client.key, device.entry.clone(), cancel)
+                .ok_or_else(|| {
+                    (STATUS_ST_DEV_BUSY, UsbIpError::from(ErrorKind::DeviceBusy(busid.clone())))
+                })?;
             let session = usb.open(&busid).map_err(|e| (import_status(&e), e))?;
             Ok((ActiveExport { usb: session, _guard: guard }, device))
         })
         .await
         .unwrap_or_else(|e| Err((STATUS_ST_DEV_ERR, e)))
     }
+}
+
+/// Pairing attempts are logged, since failed ones may be an attack.
+async fn pair(stream: &mut TcpStream, keyring: &Keyring) -> UsbIpResult<()> {
+    match server_pair(stream, keyring, &own_name()).await? {
+        Ok(client) => {
+            info!(name = %client.name, fingerprint = %client.key.fingerprint(), "paired a client");
+        },
+        Err(PairingRefusal::NotOpen) => {
+            warn!("a client tried to pair, but there is no valid code; see \"usbip-server pair\"");
+        },
+        Err(PairingRefusal::WrongCode { attempts_left: 0 }) => {
+            warn!("too many wrong pairing codes, the current one is no longer valid");
+        },
+        Err(PairingRefusal::WrongCode { attempts_left }) => {
+            warn!(attempts_left, "a client tried to pair with a wrong code");
+        },
+    }
+    Ok(())
+}
+
+fn own_name() -> String {
+    gethostname::gethostname().to_string_lossy().into_owned()
+}
+
+fn buffered(read: OwnedReadHalf) -> BufReader<OwnedReadHalf> {
+    BufReader::with_capacity(16 * 1024, read)
 }
 
 fn canonical(peer: SocketAddr) -> SocketAddr {

@@ -1,4 +1,5 @@
 pub mod api;
+pub mod api_access;
 pub mod bandwidth;
 pub mod discovery;
 pub mod exports;
@@ -12,6 +13,7 @@ mod libusb_hotplug;
 mod libusb_transfer;
 pub mod metrics;
 mod outbox;
+pub mod pairing_cli;
 pub mod server;
 pub mod session;
 pub mod usb;

@@ -98,11 +98,11 @@ impl StateDir {
             use std::os::unix::fs::PermissionsExt;
             let mode = file.metadata()?.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
-                let message = format!("other users can access it (mode {mode:o}); chmod it to 600");
-                return Err(describe(
-                    io::Error::new(io::ErrorKind::PermissionDenied, message),
-                    &path,
-                ));
+                return Err(ErrorKind::InvalidMessage(format!(
+                    "other users can access {} (mode {mode:o}); chmod it to 600",
+                    path.display()
+                ))
+                .into());
             }
         }
         let mut text = String::new();
@@ -165,6 +165,16 @@ impl StateDir {
             .open(&path)
             .map_err(|e| describe(e, &path))
     }
+}
+
+/// 256 random bits as text.
+pub fn random_token() -> UsbIpResult<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| ErrorKind::Encryption("no random numbers".into()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn private(options: &mut OpenOptions) -> &mut OpenOptions {

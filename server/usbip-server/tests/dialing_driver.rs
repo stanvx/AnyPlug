@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use common::*;
 use usbip_client::{
-    AttachStream, Client, ClientConfig, ImportStatus, ReconnectConfig, RemoteDevice, VhciBackend,
-    VhciPort,
+    AttachStream, Client, ClientConfig, ImportStatus, ReconnectConfig, RemoteDevice, Security,
+    VhciBackend, VhciPort,
 };
 use usbip_core::error::{ErrorKind, UsbIpResult};
 use usbip_core::protocol::{encode_import_request, UsbIpDeviceEntry};
@@ -96,19 +96,28 @@ impl VhciBackend for FakeDriver {
     }
 }
 
-fn client(driver: &Arc<FakeDriver>, encrypt: bool) -> Client {
+/// Keys that no test has paired.
+fn client(driver: &Arc<FakeDriver>) -> (Client, tempfile::TempDir) {
+    let state = tempfile::tempdir().unwrap();
     let reconnect = ReconnectConfig { initial_delay_secs: 0, ..ReconnectConfig::default() };
-    let config = ClientConfig { reconnect, encrypt, ..ClientConfig::default() };
-    Client::new_with_vhci(config, driver.clone()).unwrap()
+    let state_dir = Some(state.path().into());
+    let config = ClientConfig { reconnect, state_dir, ..ClientConfig::default() };
+    (Client::new_with_vhci(config, driver.clone()).unwrap(), state)
+}
+
+async fn pair(server: &TestServer, client: &Client) {
+    let code = server.keyring().open_pairing(Duration::from_secs(60)).unwrap();
+    client.pair(server.addr, &code, "test").await.unwrap();
 }
 
 #[tokio::test]
-async fn unencrypted_the_driver_talks_to_the_server_itself() {
+async fn unpaired_the_driver_talks_to_the_server_itself() {
     let dev = device("1-1");
     let server = TestServer::with_devices(std::slice::from_ref(&dev)).await;
     let driver = Arc::new(FakeDriver::default());
 
-    let imported = within(client(&driver, false).import_device(server.addr, "1-1")).await.unwrap();
+    let (client, _state) = client(&driver);
+    let imported = within(client.import_device(server.addr, "1-1")).await.unwrap();
     assert_eq!(imported.status(), ImportStatus::Attached);
     let (remote, stream) = driver.last();
     assert_eq!((remote.port, remote.busid.as_str()), (server.addr.port(), "1-1"));
@@ -121,30 +130,38 @@ async fn unencrypted_the_driver_talks_to_the_server_itself() {
 }
 
 #[tokio::test]
-async fn encrypted_the_driver_is_sent_to_a_local_relay() {
-    let dev = device("1-1");
-    let config = ServerConfig { encryption_enabled: true, ..ServerConfig::default() };
-    let server = TestServer::start(config, FakeBackend::with_devices(vec![dev.clone()])).await;
-    let driver = Arc::new(FakeDriver::default());
+async fn paired_the_driver_is_sent_to_a_local_relay() {
+    for security in [Security::Auto, Security::Plaintext] {
+        let dev = device("1-1");
+        let config = ServerConfig { allow_plaintext: true, ..ServerConfig::default() };
+        let server = TestServer::start(config, FakeBackend::with_devices(vec![dev.clone()])).await;
+        let driver = Arc::new(FakeDriver::default());
+        let (client, _state) = client(&driver);
+        pair(&server, &client).await;
 
-    let imported = within(client(&driver, true).import_device(server.addr, "1-1")).await.unwrap();
-    let (remote, _) = driver.last();
-    assert_eq!(remote.host, "127.0.0.1");
-    assert_ne!(remote.port, server.addr.port());
-    assert_ne!(remote.busid, "1-1");
-    driver.read_descriptor().await;
+        let client = client.with_security(security);
+        let imported = within(client.import_device(server.addr, "1-1")).await.unwrap();
+        let (remote, _) = driver.last();
+        assert_eq!(remote.host, "127.0.0.1");
+        assert_ne!(remote.port, server.addr.port());
+        assert_ne!(remote.busid, "1-1");
+        driver.read_descriptor().await;
 
-    within(imported.detach()).await;
-    eventually("server released the device", || server.server.exports.is_empty()).await;
+        within(imported.detach()).await;
+        eventually("server released the device", || server.server.exports.is_empty()).await;
+    }
 }
 
 #[tokio::test]
 async fn a_lost_connection_is_restored() {
-    for encrypt in [false, true] {
+    for paired in [false, true] {
         let dev = device("1-1");
         let server = TestServer::with_devices(std::slice::from_ref(&dev)).await;
         let driver = Arc::new(FakeDriver::default());
-        let client = client(&driver, encrypt);
+        let (client, _state) = client(&driver);
+        if paired {
+            pair(&server, &client).await;
+        }
         let imported = within(client.import_device(server.addr, "1-1")).await.unwrap();
 
         driver.last().1.shutdown(Shutdown::Both).unwrap();
@@ -161,7 +178,8 @@ async fn a_lost_connection_is_restored() {
 async fn an_unknown_device_is_reported_without_the_driver() {
     let server = TestServer::with_devices(&[device("1-1")]).await;
     let driver = Arc::new(FakeDriver::default());
-    let error = client(&driver, false).import_device(server.addr, "9-9").await.unwrap_err();
+    let (client, _state) = client(&driver);
+    let error = client.import_device(server.addr, "9-9").await.unwrap_err();
     assert!(matches!(error.kind(), ErrorKind::DeviceNotFound(_)), "{error}");
     assert!(driver.ports.lock().unwrap().is_empty());
 }

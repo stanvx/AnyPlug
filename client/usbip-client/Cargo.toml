@@ -23,6 +23,7 @@ zerocopy = { workspace = true }
 rand = { workspace = true }
 tokio-util = { workspace = true }
 dirs = "6"
+gethostname = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 winapi = { workspace = true }
