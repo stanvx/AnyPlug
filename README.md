@@ -23,7 +23,7 @@ Nobody has reported results with real devices yet;
 | **Windows** 10 (1903) and 11 | Written, not tested on hardware. Only devices with the WinUSB driver, so [not controllers, keyboards and mice as they come](docs/SETUP.md#which-devices-can-be-shared) | Written, not tested on hardware. Needs the separate [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver |
 | **macOS** 11 and newer | Written, never run on a Mac | Written, never run on a Mac. Needs a signing permission that Apple has to grant first |
 | **Android** 9 and newer, **Android TV** 8 and newer | Written, not tested on hardware | Only rooted devices whose kernel has `vhci-hcd`. Others: not possible |
-| **iPhone, iPad** | Game controllers only, as a [virtual gamepad](docs/IOS.md). App written, not built or tested yet. iOS gives apps no access to other USB devices | Not possible |
+| **iPhone, iPad** | Game controllers only, as a [virtual gamepad](docs/IOS.md). App builds, but has never been run. iOS gives apps no access to other USB devices | Not possible |
 | Raspberry Pi 1 and Zero (ARMv6), RISC-V | No build | No build |
 
 Webcams, microphones and other audio devices (isochronous transfers) are

@@ -4,8 +4,8 @@ The app shares game controllers that are connected to an iPhone or iPad with a
 computer. The computer imports them with its normal AnyPlug client.
 
 **Status:** the engine is tested on Linux, where a kernel attaches the gamepad
-(`virtual_gamepad` in `ci/e2e/suite-core.sh`). The app itself has not been
-compiled or run yet, since that needs a Mac.
+(`virtual_gamepad` in `ci/e2e/suite-core.sh`). The app itself builds for
+the simulator in CI, but nobody has run it yet, on a simulator or a device.
 
 ## What it can do
 
