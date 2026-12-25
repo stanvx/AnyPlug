@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Home Assistant add-on uses the released server and needs no extra
   privileges. It supports `amd64` and `aarch64`.
 
+- `packaging/install.sh` keeps the options of an installed server and stops if
+  others are given, so that running it again cannot drop an `--allow`.
+- The Linux client detaches devices that a killed client left attached.
+- The Windows service writes its log next to its keys, see
+  [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
 ### Removed
 
 - The launchd job `com.anyplug.usbip-server`; use
