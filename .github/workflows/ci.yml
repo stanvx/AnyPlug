@@ -20,6 +20,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Enough for a readable backtrace, and much faster to build, link and cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 defaults:
   run:
@@ -77,6 +79,22 @@ jobs:
         run: cargo build --locked ${{ matrix.packages }}
       - name: Test
         run: cargo test --locked ${{ matrix.packages }}
+      # Both architectures, one of which no test machine has, and the files
+      # around them. In this job because macOS runners are scarce: a job of its
+      # own waits in the queue for longer than it runs.
+      - name: Type-check client and server for both macOS architectures
+        if: runner.os == 'macOS' && !cancelled()
+        env:
+          PKG_CONFIG_LIBDIR: /nonexistent # the bundled libusb, as in a release
+        run: |
+          rustup component add clippy
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup target add "${target}"
+            cargo clippy --locked --target "${target}" -p usbip-client -p usbip-server -- -D warnings
+          done
+      - name: macOS property lists
+        if: runner.os == 'macOS' && !cancelled()
+        run: plutil -lint macos/*.plist macos/client.entitlements
 
   # The static ARM binaries that a release ships. Built here too, so that a
   # broken cross build shows up in a pull request and not on a tag. The x86_64
@@ -109,27 +127,6 @@ jobs:
             "${{ matrix.qemu }}" "target/${{ matrix.target }}/release/${name}" --help
           done
 
-  # The tests above build the macOS client for one architecture. This adds the
-  # other one, which no test machine has, and the files around it.
-  macos:
-    name: macOS packages
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - run: ci/setup-rust.sh clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Type-check client and server for both architectures
-        env:
-          PKG_CONFIG_LIBDIR: /nonexistent # the bundled libusb, as in a release
-        run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            rustup target add "${target}"
-            cargo clippy --locked --target "${target}" -p usbip-client -p usbip-server -- -D warnings
-          done
-      - name: Property lists
-        run: plutil -lint macos/*.plist macos/client.entitlements
-
   installer:
     name: Linux installer
     runs-on: ubuntu-24.04
@@ -157,6 +154,9 @@ jobs:
       - run: |
           ci/setup-rust.sh
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ios/rust
       - name: Generate the Xcode project
         run: |
           brew install --quiet xcodegen
