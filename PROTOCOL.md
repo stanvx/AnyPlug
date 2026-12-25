@@ -49,7 +49,7 @@ All integers are big-endian. The contents of USB transfers, including the
 |--------|---------------|---------------------------------------------------------|
 | 0      | `ST_OK`       | success                                                 |
 | 1      | `ST_NA`       | the client is not paired (section 5), or no pairing code is active |
-| 2      | `ST_DEV_BUSY` | another client or a local program uses the device       |
+| 2      | `ST_DEV_BUSY` | another client still uses the device after 2 seconds, or a local program does |
 | 3      | `ST_DEV_ERR`  | the device could not be opened or claimed               |
 | 4      | `ST_NODEV`    | no such device, or the allowlist hides it               |
 | 5      | `ST_ERROR`    | the pairing code is wrong                               |

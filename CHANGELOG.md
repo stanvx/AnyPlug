@@ -83,6 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Importing a device again right after detaching it no longer fails with "in use".
 - Errors say what to do when the server is off, the computer does not answer, the
   port is taken, or a container has no USB access.
 - Documentation no longer mentions commands, packages, store listings and latency

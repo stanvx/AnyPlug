@@ -127,15 +127,17 @@ class UsbIpListenerTest {
         first.socket.close()
         assertTrue(disconnected.await(5, TimeUnit.SECONDS))
         assertEquals(0, connected.get())
-        // The claim is released just after the callback.
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        var status = UsbIpWire.ST_DEV_BUSY
-        while (status == UsbIpWire.ST_DEV_BUSY && System.nanoTime() < deadline) {
-            val retry = Peer()
-            retry.send(UsbIpWire.encodeImportRequest("1-5"))
-            status = UsbIpWire.decodeOpCommon(retry.read(8)).status
-        }
-        assertEquals(UsbIpWire.ST_OK, status)
+        Peer().import()
+    }
+
+    @Test
+    fun `an import waits for the last session to end`() {
+        val first = Peer().also { it.import() }
+        val second = Peer()
+        second.send(UsbIpWire.encodeImportRequest("1-5"))
+        Thread.sleep(200)
+        first.socket.close()
+        assertEquals(UsbIpWire.ST_OK, UsbIpWire.decodeOpCommon(second.read(8)).status)
     }
 
     @Test

@@ -63,6 +63,9 @@ use crate::usb_backend::{UsbBackend, UsbSession};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How soon a revocation ends sessions that are already open.
 const REVOCATION_INTERVAL: Duration = Duration::from_secs(1);
+/// How long an import waits for a device that is in use. A client that detaches
+/// and imports again at once arrives before its last session has ended here.
+const RELEASE_GRACE: Duration = Duration::from_secs(2);
 /// Time sessions have to release their devices when the server stops.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once; further ones wait in the listen backlog.
@@ -613,7 +616,7 @@ impl Connection {
         W: AsyncWrite + WireSink + AsRef<TcpStream> + Unpin,
     {
         let cancel = self.shutdown.child_token();
-        let (export, device) = match self.open_export(busid, client, cancel.clone()).await {
+        let (export, device) = match self.open_when_released(busid, client, cancel.clone()).await {
             Ok(opened) => opened,
             Err((status, e)) => {
                 warn!(%busid, status, "import refused: {e}");
@@ -654,6 +657,35 @@ impl Connection {
         let (Some(key), Some(keyring)) = (&client.key, &self.keyring) else { return Ok(None) };
         let revoked = || ErrorKind::NotPaired("the client was just revoked".into()).into();
         keyring.find(Role::Client, key)?.ok_or_else(revoked).map(Some)
+    }
+
+    /// Like [`Self::open_export`], but gives another session [`RELEASE_GRACE`]
+    /// to release the device.
+    async fn open_when_released(
+        &self,
+        busid: &str,
+        client: Client,
+        cancel: CancellationToken,
+    ) -> Result<(ActiveExport, ExportedDevice), (u32, UsbIpError)> {
+        let deadline = tokio::time::Instant::now() + RELEASE_GRACE;
+        loop {
+            // Before the attempt, so that a release right after it counts.
+            let released = self.exports.released();
+            let opened = self.open_export(busid, client, cancel.clone()).await;
+            let reserved =
+                matches!(&opened, Err((_, e)) if matches!(e.kind(), ErrorKind::DeviceBusy(_)));
+            if !reserved {
+                return opened;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return opened,
+                waited = tokio::time::timeout_at(deadline, released) => {
+                    if waited.is_err() {
+                        return opened;
+                    }
+                },
+            }
+        }
     }
 
     /// Reserve and claim a device. On failure returns the status to report;

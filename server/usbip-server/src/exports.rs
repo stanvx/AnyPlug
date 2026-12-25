@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::futures::Notified;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use usbip_core::keyring::PublicKey;
 use usbip_core::protocol::UsbIpDeviceEntry;
@@ -26,6 +28,7 @@ pub struct Export {
 #[derive(Debug, Default)]
 pub struct ExportRegistry {
     exports: Mutex<HashMap<String, Export>>,
+    released: Notify,
 }
 
 impl ExportRegistry {
@@ -62,6 +65,12 @@ impl ExportRegistry {
         exports.insert(busid.clone(), Export { peer, entry, client, cancel });
         metrics::DEVICES_EXPORTED.set(exports.len() as i64);
         Some(ExportGuard { registry: self.clone(), busid })
+    }
+
+    /// Completes when a device becomes available after this call, whether or
+    /// not the future was polled by then.
+    pub fn released(&self) -> Notified<'_> {
+        self.released.notified()
     }
 
     pub fn get(&self, busid: &str) -> Option<Export> {
@@ -121,5 +130,7 @@ impl Drop for ExportGuard {
         let mut exports = self.registry.lock();
         exports.remove(&self.busid);
         metrics::DEVICES_EXPORTED.set(exports.len() as i64);
+        drop(exports);
+        self.registry.released.notify_waiters();
     }
 }

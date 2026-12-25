@@ -287,6 +287,18 @@ async fn busy_unknown_and_failing_devices_are_reported() {
     RawClient::import(server.addr, "1-1").await;
 }
 
+/// The new connection can arrive before the old session has ended.
+#[tokio::test]
+async fn an_import_waits_for_the_last_session_to_end() {
+    let server = TestServer::with_devices(&[device("1-1")]).await;
+    let holder = RawClient::import(server.addr, "1-1").await;
+    let again = tokio::spawn(RawClient::import(server.addr, "1-1"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!again.is_finished());
+    drop(holder);
+    within(again).await.unwrap();
+}
+
 #[tokio::test]
 async fn disconnect_with_urbs_in_flight_releases_the_device() {
     let dev = device("1-1");

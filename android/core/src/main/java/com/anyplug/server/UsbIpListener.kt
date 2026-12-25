@@ -12,8 +12,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Accepts USB/IP connections and offers one device on them.
@@ -49,7 +49,7 @@ class UsbIpListener(
     private var closed = false
 
     /** Held by the connection that has the device imported. */
-    private val claimed = AtomicBoolean(false)
+    private val claim = Semaphore(1)
 
     /** Bind the port. Separate from [serve] so callers know when sharing is live. */
     fun bind(): Int {
@@ -250,7 +250,9 @@ class UsbIpListener(
             output.write(UsbIpWire.encodeImportError(UsbIpWire.ST_NODEV))
             return
         }
-        if (!claimed.compareAndSet(false, true)) {
+        // A client that detaches and imports again at once arrives before its
+        // last session has ended here.
+        if (!claim.tryAcquire(RELEASE_GRACE_MS, TimeUnit.MILLISECONDS)) {
             hooks.log("import refused: device is in use")
             output.write(UsbIpWire.encodeImportError(UsbIpWire.ST_DEV_BUSY))
             return
@@ -277,7 +279,7 @@ class UsbIpListener(
                 hooks.log("client released $busId")
             }
         } finally {
-            claimed.set(false)
+            claim.release()
         }
     }
 
@@ -287,6 +289,7 @@ class UsbIpListener(
 
     private companion object {
         const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        const val RELEASE_GRACE_MS = 2_000L
         const val MAX_HANDSHAKES_PER_ADDRESS = 4
         const val INPUT_BUFFER = 64 * 1024
         const val MAX_CLIENTS = 16
