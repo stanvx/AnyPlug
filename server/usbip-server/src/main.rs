@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 use usbip_core::address::listen;
+use usbip_core::device_id::DeviceId;
 use usbip_core::error::UsbIpResult;
 use usbip_core::keyring::{Keyring, Role};
 use usbip_core::{state, tailscale};
@@ -121,9 +122,27 @@ pub enum Commands {
         /// Time until the code expires
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
         minutes: u64,
+
+        /// Let the new client use only this device, such as 046d:c261
+        /// (repeatable). Default: all that the server shares
+        #[arg(long, value_name = "VID:PID")]
+        allow: Vec<DeviceId>,
     },
     /// List the paired clients
     Clients,
+    /// Choose which devices a paired client may use
+    Limit {
+        /// Name or fingerprint from the list
+        client: String,
+
+        /// Let it use only this device, such as 046d:c261 (repeatable)
+        #[arg(long, value_name = "VID:PID", required_unless_present = "all")]
+        allow: Vec<DeviceId>,
+
+        /// Let it use every device that the server shares
+        #[arg(long, conflicts_with = "allow")]
+        all: bool,
+    },
     /// Remove a paired client and end its sessions
     Revoke {
         /// Name or fingerprint from the list
@@ -295,14 +314,17 @@ async fn manage(command: &Commands) -> UsbIpResult<()> {
     stop_without_sudo();
     let keyring = Keyring::open(None)?;
     match command {
-        Commands::Pair { minutes } => {
+        Commands::Pair { minutes, allow } => {
             let signal = termination_signal()?;
             tokio::select! {
-                paired = pairing_cli::pair(&keyring, Duration::from_secs(minutes * 60)) => paired,
+                paired = pairing_cli::pair(&keyring, Duration::from_secs(minutes * 60), allow) => paired,
                 _ = signal => Ok(()),
             }
         },
         Commands::Clients => pairing_cli::list(&keyring, Role::Client),
+        Commands::Limit { client, allow, all } => {
+            pairing_cli::limit(&keyring, client, (!all).then(|| allow.clone()))
+        },
         Commands::Revoke { client } => pairing_cli::revoke(&keyring, Role::Client, client),
         Commands::Token { renew } => {
             println!("{}", api_access::token(keyring.state(), *renew)?);

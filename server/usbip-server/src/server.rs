@@ -28,7 +28,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use usbip_core::address::listen;
 use usbip_core::error::{ErrorKind, UsbErrorCode, UsbIpError, UsbIpResult};
-use usbip_core::keyring::{Keyring, PairingRefusal, PublicKey, Role};
+use usbip_core::keyring::{Keyring, PairingRefusal, Peer, PublicKey, Role};
 use usbip_core::net::{clear_low_latency, configure_tcp};
 use usbip_core::protocol::{
     encode_devlist_reply, encode_import_reply, parse_busid_field, ExportedDevice, OpCommon,
@@ -361,7 +361,7 @@ impl Server {
         }
     }
 
-    /// End sessions of clients that are revoked meanwhile, which is done by
+    /// End sessions of clients that are revoked or limited meanwhile, which is done by
     /// another process. Never returns.
     async fn revocation_loop(&self) {
         let Some(keyring) = &self.keyring else { return std::future::pending().await };
@@ -372,8 +372,11 @@ impl Server {
             }
             // An unreadable file is no reason to end anything.
             let Ok(clients) = keyring.peers(Role::Client) else { continue };
-            for export in self.exports.end_unpaired(|key| clients.iter().any(|c| c.key == *key)) {
-                warn!(peer = %export.peer, "ending session: the client was revoked");
+            let may_use = |key: &PublicKey, entry: &UsbIpDeviceEntry| {
+                clients.iter().any(|c| c.key == *key && c.may_use(entry.vid(), entry.pid()))
+            };
+            for export in self.exports.end_disallowed(may_use) {
+                warn!(peer = %export.peer, "ending session: the client may no longer use the device");
             }
         }
     }
@@ -527,7 +530,9 @@ impl Connection {
         match request {
             Request::DeviceList => {
                 let usb = self.usb.clone();
-                let devices = blocking(move || usb.exportable()).await?;
+                let mut devices = blocking(move || usb.exportable()).await?;
+                let allowed = self.paired_client(&client)?;
+                devices.retain(|d| may_use(&allowed, &d.entry));
                 debug!("sending device list: {} devices", devices.len());
                 writer.write_all(&encode_devlist_reply(&devices)).await
             },
@@ -643,6 +648,14 @@ impl Connection {
         closed
     }
 
+    /// The current entry of a client that has proven its key. Fails if it was
+    /// revoked since.
+    fn paired_client(&self, client: &Client) -> UsbIpResult<Option<Peer>> {
+        let (Some(key), Some(keyring)) = (&client.key, &self.keyring) else { return Ok(None) };
+        let revoked = || ErrorKind::NotPaired("the client was just revoked".into()).into();
+        keyring.find(Role::Client, key)?.ok_or_else(revoked).map(Some)
+    }
+
     /// Reserve and claim a device. On failure returns the status to report;
     /// everything acquired so far has been released again.
     async fn open_export(
@@ -654,10 +667,13 @@ impl Connection {
         let usb = self.usb.clone();
         let exports = self.exports.clone();
         let busid = busid.to_string();
+        let allowed = self.paired_client(&client).map_err(|e| (STATUS_ST_DEV_ERR, e))?;
         blocking(move || {
-            let device = usb.find(&busid).ok_or_else(|| {
-                (STATUS_ST_NODEV, UsbIpError::from(ErrorKind::DeviceNotFound(busid.clone())))
-            })?;
+            // To a client, devices it may not use do not exist.
+            let device =
+                usb.find(&busid).filter(|d| may_use(&allowed, &d.entry)).ok_or_else(|| {
+                    (STATUS_ST_NODEV, UsbIpError::from(ErrorKind::DeviceNotFound(busid.clone())))
+                })?;
             let guard = exports
                 .reserve_for(client.peer, client.key, device.entry.clone(), cancel)
                 .ok_or_else(|| {
@@ -669,6 +685,11 @@ impl Connection {
         .await
         .unwrap_or_else(|e| Err((STATUS_ST_DEV_ERR, e)))
     }
+}
+
+/// Clients that need not be paired may use everything.
+fn may_use(client: &Option<Peer>, entry: &UsbIpDeviceEntry) -> bool {
+    client.as_ref().is_none_or(|client| client.may_use(entry.vid(), entry.pid()))
 }
 
 /// Pairing attempts are logged, since failed ones may be an attack.

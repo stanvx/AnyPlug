@@ -288,9 +288,16 @@ A code works once, and only for five attempts.
 | macOS | `sudo usbip-server pair` | `usbip-client pair SERVER` |
 | Container | `docker exec anyplug-server usbip-server pair` | |
 | Show paired computers | `sudo usbip-server clients` | `sudo usbip-client servers` |
+| Limit one to certain devices | `sudo usbip-server limit NAME --allow 046d:c261` | |
 | Remove one | `sudo usbip-server revoke NAME` | `sudo usbip-client unpair NAME` |
 
-Revoking ends running sessions within a second or so. Clients on the server
+A paired computer may use every device that the server shares, unless it is
+limited. `pair --allow 046d:c261` limits it from the start, and
+`limit NAME --all` lifts the limit. On Windows, use `anyplug` instead of
+`usbip-server`. Limits have no effect on a server with `--allow-unpaired`, where
+the computer could connect without pairing.
+
+Revoking and limiting end running sessions within a second or so. Clients on the server
 itself have to pair as well, since every program and user there can reach it.
 
 Paired connections are encrypted. `usbip-client connect --encrypt` fails instead

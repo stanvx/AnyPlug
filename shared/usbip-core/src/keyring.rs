@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
+use crate::device_id::DeviceId;
 use crate::error::{ErrorKind, UsbIpError, UsbIpResult};
 use crate::pairing_code::{PairingCode, PSK_SIZE};
 use crate::secure;
@@ -122,6 +123,20 @@ pub struct Peer {
     /// Only for servers: where it was reached, as `host:port`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+    /// Only for clients: the devices it may use. Missing means all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<Vec<DeviceId>>,
+}
+
+impl Peer {
+    fn is_called(&self, name_or_fingerprint: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name_or_fingerprint)
+            || self.key.fingerprint().eq_ignore_ascii_case(name_or_fingerprint)
+    }
+
+    pub fn may_use(&self, vid: u16, pid: u16) -> bool {
+        self.devices.as_ref().is_none_or(|devices| devices.contains(&DeviceId { vid, pid }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +171,10 @@ struct Pairing {
     expires_at: u64,
     lifetime: u64,
     failures: u32,
+    /// What the client may use. If missing, a client that was limited before
+    /// remains so.
+    #[serde(default)]
+    devices: Option<Vec<DeviceId>>,
 }
 
 impl Pairing {
@@ -277,14 +296,26 @@ impl Keyring {
         let _lock = self.state.lock()?;
         let mut peers = self.read_peers()?;
         let matches = |peer: &Peer| {
-            peer.name.eq_ignore_ascii_case(which)
-                || peer.key.fingerprint().eq_ignore_ascii_case(which)
-                || peer.addresses.iter().any(|a| a.eq_ignore_ascii_case(which))
+            peer.is_called(which) || peer.addresses.iter().any(|a| a.eq_ignore_ascii_case(which))
         };
         let (removed, kept) = peers.of(role).drain(..).partition(matches);
         *peers.of(role) = kept;
         self.write_peers(&peers)?;
         Ok(removed)
+    }
+
+    /// Let the clients whose name or fingerprint is `which` use only `devices`,
+    /// or all if that is missing. Returns these clients.
+    pub fn limit(&self, which: &str, devices: Option<Vec<DeviceId>>) -> UsbIpResult<Vec<Peer>> {
+        let _lock = self.state.lock()?;
+        let mut peers = self.read_peers()?;
+        let mut changed = Vec::new();
+        for client in peers.clients.iter_mut().filter(|client| client.is_called(which)) {
+            client.devices.clone_from(&devices);
+            changed.push(client.clone());
+        }
+        self.write_peers(&peers)?;
+        Ok(changed)
     }
 
     fn read_peers(&self) -> UsbIpResult<Peers> {
@@ -306,6 +337,15 @@ fn read_identity(state: &StateDir) -> UsbIpResult<Option<Identity>> {
 impl Keyring {
     /// Create a pairing code. An earlier one stops working.
     pub fn open_pairing(&self, lifetime: Duration) -> UsbIpResult<PairingCode> {
+        self.open_limited_pairing(lifetime, None)
+    }
+
+    /// Like [`Self::open_pairing`], for a client that may only use `devices`.
+    pub fn open_limited_pairing(
+        &self,
+        lifetime: Duration,
+        devices: Option<Vec<DeviceId>>,
+    ) -> UsbIpResult<PairingCode> {
         let code = PairingCode::generate()?;
         let lifetime = lifetime.min(MAX_CODE_LIFETIME).as_secs().max(1);
         let pairing = Pairing {
@@ -313,6 +353,7 @@ impl Keyring {
             expires_at: now() + lifetime,
             lifetime,
             failures: 0,
+            devices,
         };
         let _lock = self.state.lock()?;
         self.state.write(PAIRING_FILE, &to_json(&pairing)?)?;
@@ -347,7 +388,11 @@ impl Keyring {
                 // First, so that no failure below can leave the code usable.
                 self.state.remove(PAIRING_FILE)?;
                 let mut peers = self.read_peers()?;
-                let peer = add(&mut peers.clients, key, &name);
+                let mut peer = add(&mut peers.clients, key, &name);
+                if pairing.devices.is_some() {
+                    set_devices(&mut peers.clients, &key, &pairing.devices);
+                    peer.devices = pairing.devices;
+                }
                 self.write_peers(&peers)?;
                 Ok(Ok(peer))
             },
@@ -373,16 +418,18 @@ impl Keyring {
 
 /// Add a computer, or rename it if it is known already.
 fn add(peers: &mut Vec<Peer>, key: PublicKey, name: &str) -> Peer {
-    let addresses = peers.iter().find(|p| p.key == key).map(|p| p.addresses.clone());
+    let known = peers.iter().find(|p| p.key == key).cloned();
+    let (addresses, devices) = known.map(|p| (p.addresses, p.devices)).unwrap_or_default();
     peers.retain(|p| p.key != key);
-    let peer = Peer {
-        name: clean_name(name),
-        key,
-        paired_at: now(),
-        addresses: addresses.unwrap_or_default(),
-    };
+    let peer = Peer { name: clean_name(name), key, paired_at: now(), addresses, devices };
     peers.push(peer.clone());
     peer
+}
+
+fn set_devices(clients: &mut [Peer], key: &PublicKey, devices: &Option<Vec<DeviceId>>) {
+    for client in clients.iter_mut().filter(|client| client.key == *key) {
+        client.devices.clone_from(devices);
+    }
 }
 
 fn assign_address(servers: &mut [Peer], key: &PublicKey, address: &str) {
@@ -486,6 +533,28 @@ mod tests {
     }
 
     #[test]
+    fn limits_last_until_they_are_changed() {
+        let (_dir, ring) = keyring();
+        let key = key();
+        ring.add_client(key, "Laptop").unwrap();
+        let client = || ring.find(Role::Client, &key).unwrap().unwrap();
+        assert!(client().may_use(1, 2));
+
+        let id = DeviceId { vid: 1, pid: 2 };
+        assert_eq!(ring.limit("laptop", Some(vec![id])).unwrap(), [client()]);
+        assert!(client().may_use(1, 2) && !client().may_use(1, 3));
+        // Pairing again is no way around it.
+        ring.add_client(key, "Other name").unwrap();
+        assert!(!client().may_use(1, 3));
+
+        ring.limit(&key.fingerprint(), Some(Vec::new())).unwrap();
+        assert!(!client().may_use(1, 2));
+        ring.limit("other name", None).unwrap();
+        assert!(client().may_use(1, 3));
+        assert!(ring.limit("Laptop", None).unwrap().is_empty());
+    }
+
+    #[test]
     fn clients_can_be_revoked_by_name_and_fingerprint() {
         let (_dir, ring) = keyring();
         let (a, b) = (key(), key());
@@ -542,7 +611,13 @@ mod tests {
 
     #[test]
     fn codes_expire_even_if_the_clock_is_set_back() {
-        let pairing = Pairing { psk: String::new(), expires_at: 1300, lifetime: 300, failures: 0 };
+        let pairing = Pairing {
+            psk: String::new(),
+            expires_at: 1300,
+            lifetime: 300,
+            failures: 0,
+            devices: None,
+        };
         assert!(pairing.is_valid(1000) && pairing.is_valid(1299));
         assert!(!pairing.is_valid(1300) && !pairing.is_valid(900));
     }

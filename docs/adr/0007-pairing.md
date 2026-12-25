@@ -45,5 +45,7 @@ client of the kernel cannot authenticate at all.
   in [PERFORMANCE.md](../PERFORMANCE.md#encryption).
 - `snow` has no formal audit, and the state files protect the keys only as well
   as the operating system does.
-- A paired client may use every device the server exports. There are no
-  permissions per client.
+- A paired client may use every device the server exports, unless `limit` or
+  `pair --allow` names the VID:PID pairs it may use. The limit is stored with the
+  client's key and survives pairing again. To the client, other devices do not
+  exist.

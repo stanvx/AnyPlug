@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
+use usbip_core::device_id::DeviceId;
 use usbip_core::error::UsbIpError;
 use usbip_core::keyring::{Keyring, Role};
 use usbip_core::pairing_code::PairingCode;
@@ -114,6 +115,11 @@ enum Commands {
         /// Minutes until the code expires
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
         minutes: u64,
+
+        /// Let the new client use only this device, such as 046d:c261
+        /// (repeatable). Default: all that the server shares
+        #[arg(long, value_name = "VID:PID")]
+        allow: Vec<DeviceId>,
     },
 
     /// Pair with a server that shows a code
@@ -130,6 +136,22 @@ enum Commands {
         of: Installation,
     },
 
+    /// Choose which devices a paired client may use
+    Limit {
+        #[command(flatten)]
+        of: Installation,
+
+        /// Name or fingerprint from the list
+        client: String,
+
+        /// Let it use only this device, such as 046d:c261 (repeatable)
+        #[arg(long, value_name = "VID:PID", required_unless_present = "all")]
+        allow: Vec<DeviceId>,
+
+        /// Let it use every device that the server shares
+        #[arg(long, conflicts_with = "allow")]
+        all: bool,
+    },
     /// Remove a paired computer
     Unpair {
         #[command(flatten)]
@@ -228,12 +250,12 @@ fn run(command: Commands) -> anyhow::Result<()> {
             runtime()?.block_on(connect::connect(options))
         },
         Commands::List { server, encrypt } => runtime()?.block_on(connect::list(&server, encrypt)),
-        Commands::Pair { of, minutes } => {
+        Commands::Pair { of, minutes, allow } => {
             let keyring = of.keyring()?;
             runtime()?.block_on(async {
                 let signal = usbip_client::console::termination_signal()?;
                 tokio::select! {
-                    paired = pairing_cli::pair(&keyring, Duration::from_secs(minutes * 60)) => {
+                    paired = pairing_cli::pair(&keyring, Duration::from_secs(minutes * 60), &allow) => {
                         Ok(paired?)
                     },
                     _ = signal => Ok(()),
@@ -245,6 +267,9 @@ fn run(command: Commands) -> anyhow::Result<()> {
             let keyring = of.keyring()?;
             pairing_cli::list(&keyring, Role::Client)?;
             Ok(pairing_cli::list(&keyring, Role::Server)?)
+        },
+        Commands::Limit { of, client, allow, all } => {
+            Ok(pairing_cli::limit(&of.keyring()?, &client, (!all).then_some(allow))?)
         },
         Commands::Unpair { of, computer } => {
             let keyring = of.keyring()?;

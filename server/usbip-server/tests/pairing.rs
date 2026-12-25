@@ -12,10 +12,12 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use usbip_client::{Client, ClientConfig, Security};
+use usbip_core::device_id::DeviceId;
 use usbip_core::error::ErrorKind;
 use usbip_core::keyring::{Keyring, Role};
 use usbip_core::pairing_code::PairingCode;
 use usbip_core::protocol::{OpCommon, STATUS_ST_NA};
+use usbip_server::usb_backend::make_test_entry;
 use usbip_server::{FakeBackend, FakeDevice, ServerConfig};
 use zerocopy::IntoBytes;
 
@@ -169,6 +171,33 @@ async fn revoking_ends_the_session_and_keeps_the_client_out() {
     // Not even without protection, although this server would allow that.
     let reason = within(imported.wait_closed()).await.unwrap_err();
     assert!(reason.to_string().contains("does not know this computer"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_limited_client_sees_and_uses_only_its_devices() {
+    let gamepad = device("1-1");
+    let drive = FakeDevice::new(make_test_entry("1-2", 0x0781, 0x5567));
+    let devices = vec![gamepad.clone(), drive.clone()];
+    let server =
+        TestServer::start(ServerConfig::default(), FakeBackend::with_devices(devices)).await;
+    let (kernel, state) = (Arc::<FakeKernel>::default(), tempfile::tempdir().unwrap());
+    let client = client(&kernel, state.path(), ClientConfig::default());
+    let allow = |vid, pid| Some(vec![DeviceId { vid, pid }]);
+
+    let code = server.keyring().open_limited_pairing(LIFETIME, allow(0x046d, 0xc261)).unwrap();
+    client.pair(server.addr, &code, "couch").await.unwrap();
+    let listed = client.list_remote_devices(server.addr).await.unwrap();
+    assert_eq!(listed.iter().map(|d| d.busid_str()).collect::<Vec<_>>(), ["1-1"]);
+    let error = client.import_device(server.addr, "1-2").await.unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::DeviceNotFound(_)), "{error}");
+    assert!(!drive.is_open());
+
+    // A new limit ends sessions that it does not cover.
+    let _imported = within(client.import_device(server.addr, "1-1")).await.unwrap();
+    server.keyring().limit("couch", allow(0x0781, 0x5567)).unwrap();
+    eventually("released", || server.server.exports.is_empty()).await;
+    server.keyring().limit("couch", None).unwrap();
+    assert_eq!(client.list_remote_devices(server.addr).await.unwrap().len(), 2);
 }
 
 /// Somebody else answers at the address of a paired server: with another key,

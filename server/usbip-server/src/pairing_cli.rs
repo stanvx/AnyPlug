@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use tokio::time::{sleep, Instant};
+use usbip_core::device_id::DeviceId;
 use usbip_core::error::{ErrorKind, UsbIpResult};
 use usbip_core::keyring::{Keyring, Peer, Role};
 
@@ -15,10 +16,11 @@ use crate::discovery::get_local_ip;
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Show a pairing code and wait until a client has used it. The code stops
-/// working when the future is dropped.
-pub async fn pair(keyring: &Keyring, lifetime: Duration) -> UsbIpResult<()> {
+/// working when the future is dropped. An empty `allow` does not limit the client.
+pub async fn pair(keyring: &Keyring, lifetime: Duration, allow: &[DeviceId]) -> UsbIpResult<()> {
     let before = keyring.peers(Role::Client)?;
-    let code = keyring.open_pairing(lifetime)?;
+    let code =
+        keyring.open_limited_pairing(lifetime, (!allow.is_empty()).then(|| allow.to_vec()))?;
     let _close = CloseOnDrop(keyring);
     let minutes = lifetime.as_secs().div_ceil(60);
     println!("Pairing code: {code}");
@@ -93,6 +95,19 @@ pub fn revoke(keyring: &Keyring, role: Role, which: &str) -> UsbIpResult<()> {
     Ok(())
 }
 
+/// Change which devices a client may use. `None` means all. A running server
+/// ends sessions with other devices.
+pub fn limit(keyring: &Keyring, which: &str, devices: Option<Vec<DeviceId>>) -> UsbIpResult<()> {
+    let changed = keyring.limit(which, devices)?;
+    if changed.is_empty() {
+        return Err(ErrorKind::NotPaired(format!("no paired client is called {which:?}")).into());
+    }
+    for peer in &changed {
+        println!("{}", describe(peer));
+    }
+    Ok(())
+}
+
 fn describe(peer: &Peer) -> String {
     let when = chrono::DateTime::from_timestamp(peer.paired_at as i64, 0)
         .map(|t| t.format("%Y-%m-%d").to_string())
@@ -100,6 +115,11 @@ fn describe(peer: &Peer) -> String {
     let mut text = format!("{}  {}  since {when}", peer.name, peer.key.fingerprint());
     if !peer.addresses.is_empty() {
         text.push_str(&format!("  at {}", peer.addresses.join(", ")));
+    }
+    if let Some(devices) = &peer.devices {
+        let devices: Vec<_> = devices.iter().map(DeviceId::to_string).collect();
+        let devices = if devices.is_empty() { "nothing".into() } else { devices.join(", ") };
+        text.push_str(&format!("  may only use {devices}"));
     }
     text
 }

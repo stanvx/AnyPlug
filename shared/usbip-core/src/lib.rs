@@ -15,6 +15,7 @@
 
 pub mod address;
 pub mod descriptor;
+pub mod device_id;
 pub mod error;
 pub mod keyring;
 pub mod net;

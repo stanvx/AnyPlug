@@ -85,13 +85,18 @@ impl ExportRegistry {
         Some(export)
     }
 
-    /// End the sessions of paired clients that `is_paired` no longer accepts,
+    /// End the sessions of paired clients that `may_use` no longer accepts,
     /// and return them.
-    pub fn end_unpaired(&self, is_paired: impl Fn(&PublicKey) -> bool) -> Vec<Export> {
+    pub fn end_disallowed(
+        &self,
+        may_use: impl Fn(&PublicKey, &UsbIpDeviceEntry) -> bool,
+    ) -> Vec<Export> {
         let revoked: Vec<_> = self
             .lock()
             .values()
-            .filter(|e| !e.cancel.is_cancelled() && e.client.is_some_and(|key| !is_paired(&key)))
+            .filter(|e| {
+                !e.cancel.is_cancelled() && e.client.is_some_and(|key| !may_use(&key, &e.entry))
+            })
             .cloned()
             .collect();
         revoked.iter().for_each(|export| export.cancel.cancel());

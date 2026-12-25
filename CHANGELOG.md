@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A paired client can be limited to certain devices: `usbip-server limit NAME
+  --allow VID:PID`, or `--allow` when pairing.
 - An iPhone and iPad app that shares game controllers as a virtual gamepad, not
   yet built or tested. See [docs/IOS.md](docs/IOS.md).
 - Pairing in the Android phone and TV apps.
