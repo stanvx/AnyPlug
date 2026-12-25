@@ -311,6 +311,6 @@ A code works once, for 5 minutes unless the user chose another time (at most
 ### 5.5 Implementing it on Android
 
 AES-GCM, HMAC-SHA256, SHA-256 and PBKDF2 (`PBKDF2WithHmacSHA256`) are part of
-the platform from API 26. X25519 is missing on
-older versions; BouncyCastle and Tink provide it. The other way is to call `usbip_core::secure` through the
-existing JNI crate, which avoids a second implementation of Noise.
+the platform from API 26. X25519 is missing on older versions, so the Android
+apps take it from Tink. Their implementation is in
+`android/core/src/main/java/com/anyplug/pairing`.

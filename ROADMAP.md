@@ -8,7 +8,6 @@ the code exists, but nobody has seen it work on the real thing.
 - [ ] The [hardware checklist](docs/HARDWARE-TESTS.md) on real devices, first of
   all Linux to Linux and Linux to Windows
 - [ ] A release with the current installers and Docker image
-- [ ] Pairing in the Android apps
 - [ ] Latency over Ethernet, Wi-Fi and Tailscale, measured
 
 ## Works in automated tests
@@ -18,8 +17,8 @@ the code exists, but nobody has seen it work on the real thing.
 - [x] Interoperates with Linux's own `usbip` and `usbipd`
   (`ci/e2e/suite-interop.sh`)
 - [x] Hotplug, and reconnecting after a lost connection (`suite-core.sh`)
-- [x] Pairing, encrypted sessions, revocation (`suite-core.sh`,
-  `server/usbip-server/tests/pairing.rs`)
+- [x] Pairing, encrypted sessions, revocation, limiting a client to certain
+  devices (`suite-core.sh`, `server/usbip-server/tests/pairing.rs`)
 - [x] IPv6 (`suite-core.sh`)
 - [x] A device in use is refused to other clients (`tests/loopback.rs`)
 - [x] REST API with token and events (`tests/api.rs`)
@@ -32,7 +31,7 @@ the code exists, but nobody has seen it work on the real thing.
 - [ ] macOS server
 - [ ] macOS client, which also needs an entitlement from Apple
   ([ADR 004](docs/adr/004-macos-driverkit-vhci.md))
-- [ ] Android phone and TV: sharing, and using devices when rooted
+- [ ] Android phone and TV: pairing, sharing, and using devices when rooted
 - [ ] arm64 and armv7 on a real board
 - [ ] Discovery and connections through Tailscale
 - [ ] Playing next to Moonlight and Sunshine
@@ -44,7 +43,6 @@ the code exists, but nobody has seen it work on the real thing.
 
 - Audio devices and webcams (isochronous transfers), [ADR 0002](docs/adr/0002-v1-device-scope.md)
 - A transport that does not stall on lost packets, [ADR 0006](docs/adr/0006-datagram-transport.md)
-- Permissions per client
 - Signed Windows and macOS programs, store listings, distribution packages
 - A ready-made system image for the Raspberry Pi
 

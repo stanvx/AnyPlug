@@ -52,8 +52,9 @@ Known limits: `snow` has not been formally audited. With `--plaintext`, and with
 unpaired servers, anybody on the path can read and take over the connection. A
 client falls back to an unprotected connection, with a warning, at an address
 where it has not met a paired server; `--encrypt` prevents that. A paired client
-may use every exported device. Anybody who can reach the port can use up the
-attempts of a pairing code.
+may use every exported device, unless `limit` or `pair --allow` names the ones it
+may use; reaching any other is in scope. Anybody who can reach the port can use
+up the attempts of a pairing code.
 
 ### REST API (`server/usbip-server/src/api.rs`, `api_access.rs`)
 

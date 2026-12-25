@@ -74,10 +74,11 @@ Windows, macOS, Android, connecting at every start, updating and removing:
   and for five minutes.
 - Paired connections are authenticated and encrypted (Noise, AES-256-GCM).
 - `--allow-unpaired` turns both off, for clients that cannot pair, such as the
-  `usbip` tool of Linux and currently our Android app. Then everybody who can
-  reach the port can read your keyboard.
-- A paired computer may use every device that the server shares. `--allow` limits
-  which those are.
+  `usbip` tool of Linux. Then everybody who can reach the port can read your
+  keyboard.
+- A paired computer may use every device that the server shares, unless
+  `usbip-server limit` names the ones it may use. `--allow` limits what the
+  server shares with anybody.
 - The code has not been audited. See [SECURITY.md](SECURITY.md).
 
 ## Latency
