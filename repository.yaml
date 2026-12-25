@@ -1,0 +1,4 @@
+# Lets Home Assistant find the add-on in homeassistant/addon.
+name: AnyPlug
+url: https://github.com/stanvx/AnyPlug
+maintainer: AnyPlug Contributors

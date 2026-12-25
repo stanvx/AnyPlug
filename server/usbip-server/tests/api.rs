@@ -18,11 +18,19 @@ use axum::http::StatusCode;
 use tokio::sync::Mutex;
 use tower::util::ServiceExt;
 
-use usbip_core::protocol::{UsbIpDeviceEntry, U16BE, U32BE};
+use usbip_core::protocol::UsbIpDeviceEntry;
 use usbip_server::api::{self, DeviceLister, DiscoveredServer, MdnsBrowser, RemoteImporter};
+use usbip_server::usb_backend::make_test_entry;
+use usbip_server::ExportRegistry;
 
-/// Serialise env-var manipulation across tests so they don't trip each other up.
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+fn access() -> usbip_server::api_access::ApiAccess {
+    usbip_server::api_access::ApiAccess::new(
+        usbip_server::api_access::TokenSource::Fixed("test-token".into()),
+        &[],
+        &[],
+    )
+    .unwrap()
+}
 
 // ── Fakes ───────────────────────────────────────────────────────────
 
@@ -103,39 +111,12 @@ impl RemoteImporter for FailingImporter {
     fn abort(&self, _busid: &str) {}
 }
 
-fn make_entry(busid: &str, vid: u16, pid: u16) -> UsbIpDeviceEntry {
-    let mut entry = UsbIpDeviceEntry {
-        path: [0u8; 256],
-        busid: [0u8; 32],
-        busnum: U32BE::new(1),
-        devnum: U32BE::new(1),
-        speed: U32BE::new(3),
-        id_vendor: U16BE::new(vid),
-        id_product: U16BE::new(pid),
-        bcd_device: U16BE::new(0x0100),
-        b_device_class: 0,
-        b_device_sub_class: 0,
-        b_device_protocol: 0,
-        b_configuration_value: 1,
-        b_num_configurations: 1,
-        b_num_interfaces: 1,
-    };
-    let busid_bytes = busid.as_bytes();
-    let copy_len = busid_bytes.len().min(31);
-    entry.busid[..copy_len].copy_from_slice(&busid_bytes[..copy_len]);
-    let path = format!("/sys/bus/usb/devices/{}", busid);
-    let path_bytes = path.as_bytes();
-    let copy_len = path_bytes.len().min(255);
-    entry.path[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
-    entry
-}
-
 // ── App builders ────────────────────────────────────────────────────
 
 fn test_app_with_browser(browser: Arc<dyn MdnsBrowser + Send + Sync>) -> axum::Router {
     test_app_with_browser_and_lister_and_importer(
         browser,
-        Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         Arc::new(FailingImporter),
     )
 }
@@ -147,7 +128,8 @@ fn test_app_with_browser_and_lister_and_importer(
 ) -> axum::Router {
     let state = api::AppState {
         start_time: std::time::Instant::now(),
-        exports: Arc::new(Mutex::new(HashMap::<String, (SocketAddr, UsbIpDeviceEntry)>::new())),
+        exports: ExportRegistry::new(),
+        imports: Arc::default(),
         device_lister: lister,
         mdns_browser: browser,
         remote_importer: importer,
@@ -161,7 +143,7 @@ fn test_app_with_browser_and_lister_and_importer(
         })),
         latency_tx: api::new_latency_sender(),
     };
-    api::build_router(Arc::new(state))
+    api::build_router(Arc::new(state), access())
 }
 
 async fn post_json(
@@ -170,6 +152,8 @@ async fn post_json(
     body: &serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
     let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
         .uri(path)
         .method("POST")
         .header("content-type", "application/json")
@@ -183,27 +167,14 @@ async fn post_json(
     (status, json)
 }
 
-async fn put_json(
-    router: axum::Router,
-    path: &str,
-    body: &serde_json::Value,
-) -> (StatusCode, serde_json::Value) {
-    let req = axum::http::Request::builder()
-        .uri(path)
-        .method("PUT")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap();
-    let resp = router.oneshot(req).await.unwrap();
-    let status = resp.status();
-    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .unwrap_or_else(|e| panic!("JSON parse error: {} — body: {:?}", e, body_bytes));
-    (status, json)
-}
-
 async fn get_json(router: axum::Router, path: &str) -> (StatusCode, serde_json::Value) {
-    let req = axum::http::Request::builder().uri(path).method("GET").body(Body::empty()).unwrap();
+    let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
+        .uri(path)
+        .method("GET")
+        .body(Body::empty())
+        .unwrap();
     let resp = router.oneshot(req).await.unwrap();
     let status = resp.status();
     let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
@@ -296,8 +267,13 @@ async fn scan_with_no_body_defaults_to_five() {
     let browser = Arc::new(FakeBrowser::new(vec![]));
     let app = test_app_with_browser(browser.clone());
 
-    let req =
-        axum::http::Request::builder().method("POST").uri("/api/scan").body(Body::empty()).unwrap();
+    let req = axum::http::Request::builder()
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
+        .method("POST")
+        .uri("/api/scan")
+        .body(Body::empty())
+        .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(browser.last_timeout(), Some(5));
@@ -319,7 +295,7 @@ async fn status_returns_all_expected_fields() {
 /// production wiring (no mock path).
 #[tokio::test]
 async fn devices_uses_lister_from_server_with_backend() {
-    use usbip_server::usb_backend::{make_test_entry, FakeBackend};
+    use usbip_server::usb_backend::FakeBackend;
     use usbip_server::Server;
     use usbip_server::ServerConfig;
 
@@ -330,7 +306,7 @@ async fn devices_uses_lister_from_server_with_backend() {
     let server = Server::with_backend(ServerConfig::default(), Box::new(backend)).await.unwrap();
     let state = server.app_state(3241);
 
-    let router = api::build_router(Arc::new(state));
+    let router = api::build_router(Arc::new(state), access());
     let (status, body) = get_json(router, "/api/devices").await;
 
     assert_eq!(status, StatusCode::OK);
@@ -363,16 +339,15 @@ async fn status_uptime_advances_from_start_time() {
 }
 
 /// `POST /api/connect` returns 200 with `{busid, vid, pid, status}` from the
-/// injected `RemoteImporter`, and stores the entry in AppState so a follow-up
-/// `GET /api/devices` shows it as exported.
+/// injected `RemoteImporter`.
 #[tokio::test]
 async fn connect_returns_imported_device_info() {
     let browser = Arc::new(FakeBrowser::new(vec![]));
-    let importer = Arc::new(FakeImporter::new(make_entry("2-3", 0x1234, 0x5678)));
+    let importer = Arc::new(FakeImporter::new(make_test_entry("2-3", 0x1234, 0x5678)));
 
     let router = test_app_with_browser_and_lister_and_importer(
         browser,
-        Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         importer.clone(),
     );
 
@@ -403,7 +378,7 @@ async fn connect_returns_structured_error_on_importer_failure() {
     let browser = Arc::new(FakeBrowser::new(vec![]));
     let router = test_app_with_browser_and_lister_and_importer(
         browser,
-        Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         Arc::new(FailingImporter),
     );
 
@@ -421,18 +396,18 @@ async fn connect_returns_structured_error_on_importer_failure() {
     assert!(body["message"].is_string(), "message must be present");
 }
 
-/// Connect → device is exported → disconnect → device is gone → re-connect works.
+/// Connect, disconnect, connect again.
 #[tokio::test]
 async fn disconnect_then_reconnect_round_trip() {
     let browser = Arc::new(FakeBrowser::new(vec![]));
-    let importer = Arc::new(FakeImporter::new(make_entry("2-3", 0x1234, 0x5678)));
-    let exports: Arc<Mutex<HashMap<String, (SocketAddr, UsbIpDeviceEntry)>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let importer = Arc::new(FakeImporter::new(make_test_entry("2-3", 0x1234, 0x5678)));
+    let imports: Arc<Mutex<HashMap<String, (SocketAddr, UsbIpDeviceEntry)>>> = Arc::default();
 
     let state = Arc::new(api::AppState {
         start_time: std::time::Instant::now(),
-        exports: exports.clone(),
-        device_lister: Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        exports: ExportRegistry::new(),
+        imports: imports.clone(),
+        device_lister: Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         mdns_browser: browser,
         remote_importer: importer.clone(),
         config: Arc::new(tokio::sync::RwLock::new(api::ApiConfig {
@@ -448,29 +423,29 @@ async fn disconnect_then_reconnect_round_trip() {
 
     // 1. First connect: imported.
     let (status, body) = post_json(
-        api::build_router(state.clone()),
+        api::build_router(state.clone(), access()),
         "/api/connect",
         &serde_json::json!({"host": "10.0.0.5", "port": 3240, "busid": "2-3"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "imported");
-    assert_eq!(exports.lock().await.len(), 1, "device should be exported");
+    assert_eq!(imports.lock().await.len(), 1, "device should be recorded");
 
     // 2. Disconnect: removes the entry.
     let (status, body) = post_json(
-        api::build_router(state.clone()),
+        api::build_router(state.clone(), access()),
         "/api/disconnect",
         &serde_json::json!({"busid": "2-3"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "disconnected");
-    assert_eq!(exports.lock().await.len(), 0, "exports should be empty after disconnect");
+    assert_eq!(imports.lock().await.len(), 0, "imports should be empty after disconnect");
 
     // 3. Re-connect the same busid: must succeed (not "already exported").
     let (status, body) = post_json(
-        api::build_router(state),
+        api::build_router(state, access()),
         "/api/connect",
         &serde_json::json!({"host": "10.0.0.5", "port": 3240, "busid": "2-3"}),
     )
@@ -485,76 +460,12 @@ async fn disconnect_then_reconnect_round_trip() {
     );
 }
 
-/// `PUT /api/config` rejects out-of-range ports (0 and >65535) with a
-/// 400 + structured `ApiErrorResponse`.
-#[tokio::test]
-async fn put_config_rejects_out_of_range_ports() {
-    let browser = Arc::new(FakeBrowser::new(vec![]));
-    let router = test_app_with_browser(browser);
-
-    let (status, body) = put_json(
-        router,
-        "/api/config",
-        &serde_json::json!({"bind_address": "0.0.0.0", "port": 0, "api_port": 3241}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "port=0 must be rejected (got body={body})");
-    assert!(body["correlation_id"].is_string(), "structured error must have correlation_id");
-    assert!(body["category"].is_string(), "category must be present");
-    assert!(body["message"].is_string(), "message must be present");
-
-    let router = test_app_with_browser(Arc::new(FakeBrowser::new(vec![])));
-    let (status, body) = put_json(
-        router,
-        "/api/config",
-        &serde_json::json!({"bind_address": "0.0.0.0", "port": 70000, "api_port": 3241}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "port=70000 must be rejected (got body={body})");
-    assert!(body["correlation_id"].is_string());
-}
-
-/// `PUT /api/config` writes a TOML file that `load_config()` re-reads on
-/// the next process — round-trip persistence.
-#[tokio::test]
-async fn put_config_persists_and_reloads() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = tmp.path().join("server.toml");
-
-    let _guard = ENV_LOCK.lock().await;
-    unsafe { std::env::set_var("ANYPLUG_CONFIG_PATH", &cfg_path) };
-
-    let browser = Arc::new(FakeBrowser::new(vec![]));
-    let router = test_app_with_browser(browser);
-
-    let (status, _body) = put_json(
-        router,
-        "/api/config",
-        &serde_json::json!({"bind_address": "127.0.0.1", "port": 5555, "api_port": 6666, "encryption_enabled": true}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    let text = std::fs::read_to_string(&cfg_path).expect("config file written");
-    assert!(text.contains("5555"), "port must be in the TOML file: {text}");
-    assert!(text.contains("6666"), "api_port must be in the TOML file: {text}");
-    assert!(text.contains("127.0.0.1"), "bind_address must be in the TOML file: {text}");
-    assert!(text.contains("true"), "encryption_enabled must be in the TOML file: {text}");
-
-    let loaded = api::load_config();
-    assert_eq!(loaded.port, 5555);
-    assert_eq!(loaded.api_port, 6666);
-    assert_eq!(loaded.bind_address, "127.0.0.1");
-    assert!(loaded.encryption_enabled);
-
-    unsafe { std::env::remove_var("ANYPLUG_CONFIG_PATH") };
-}
-
 /// `/api/events` WS clients receive `latency` text frames broadcast on
 /// the `AppState` channel.
 #[tokio::test]
 async fn ws_events_forwards_latency_frames() {
     use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
     let browser = Arc::new(FakeBrowser::new(vec![]));
@@ -562,15 +473,16 @@ async fn ws_events_forwards_latency_frames() {
 
     let state = Arc::new(api::AppState {
         start_time: std::time::Instant::now(),
-        exports: Arc::new(Mutex::new(HashMap::new())),
-        device_lister: Arc::new(FixedDevices(vec![make_entry("1-1", 0x046d, 0xc261)])),
+        exports: ExportRegistry::new(),
+        imports: Arc::default(),
+        device_lister: Arc::new(FixedDevices(vec![make_test_entry("1-1", 0x046d, 0xc261)])),
         mdns_browser: browser,
         remote_importer: Arc::new(FailingImporter),
         config: Arc::new(tokio::sync::RwLock::new(api::ApiConfig::default())),
         latency_tx: latency_tx.clone(),
     });
 
-    let app = api::build_router(state.clone());
+    let app = api::build_router(state.clone(), access());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -578,8 +490,23 @@ async fn ws_events_forwards_latency_frames() {
     });
 
     // Connect a WS client.
-    let url = format!("ws://{}/api/events", addr);
-    let (mut ws, _resp) = tokio_tungstenite::connect_async(&url).await.expect("ws connect");
+    let connect = |protocols: &str, origin: Option<&str>| {
+        let mut request = format!("ws://{addr}/api/events").into_client_request().unwrap();
+        let headers = request.headers_mut();
+        headers.insert("sec-websocket-protocol", protocols.parse().unwrap());
+        if let Some(origin) = origin {
+            headers.insert("origin", origin.parse().unwrap());
+        }
+        tokio_tungstenite::connect_async(request)
+    };
+    let good = "anyplug.events, anyplug.token.test-token";
+    assert!(connect("anyplug.events", None).await.is_err());
+    assert!(connect("anyplug.events, anyplug.token.wrong", None).await.is_err());
+    // CORS does not apply to WebSockets, so this has to be checked here.
+    assert!(connect(good, Some("http://evil.example")).await.is_err());
+    let (mut ws, response) = connect(good, None).await.expect("ws connect");
+    // The token must not be echoed.
+    assert_eq!(response.headers()["sec-websocket-protocol"], "anyplug.events");
 
     // Drain the initial `connected` frame.
     let _ = ws.next().await.expect("first frame").expect("first frame ok");
@@ -610,3 +537,135 @@ async fn ws_events_forwards_latency_frames() {
 }
 
 async fn ws_stream_send_close<S>(_ws: S) {}
+
+/// The host may carry the port, and the port may be left out.
+#[tokio::test]
+async fn connect_accepts_names_and_optional_ports() {
+    let importer = Arc::new(FakeImporter::new(make_test_entry("1-1", 0x046d, 0xc261)));
+    let app = test_app_with_browser_and_lister_and_importer(
+        Arc::new(FakeBrowser::new(Vec::new())),
+        Arc::new(FixedDevices(Vec::new())),
+        importer.clone(),
+    );
+    for body in [
+        serde_json::json!({"host": "localhost", "busid": "1-1"}),
+        serde_json::json!({"host": "[::1]:5000", "busid": "1-1"}),
+        serde_json::json!({"host": "::1", "port": 6000, "busid": "1-1"}),
+    ] {
+        assert_eq!(post_json(app.clone(), "/api/connect", &body).await.0, StatusCode::OK);
+    }
+    let bad = serde_json::json!({"host": "http://localhost", "busid": "1-1"});
+    assert_eq!(post_json(app, "/api/connect", &bad).await.0, StatusCode::BAD_REQUEST);
+    let called: Vec<_> = importer.calls().into_iter().map(|(h, p, _)| (h, p)).collect();
+    let expected = [("localhost", 3240), ("::1", 5000), ("::1", 6000)];
+    assert_eq!(called, expected.map(|(h, p)| (h.to_string(), p)));
+}
+
+// ── Access ──────────────────────────────────────────────────────────
+
+/// Status and CORS header of a request to an app that allows
+/// `http://console.example`.
+async fn request(
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Option<String>) {
+    let state = api::AppState {
+        start_time: std::time::Instant::now(),
+        exports: ExportRegistry::new(),
+        imports: Arc::default(),
+        device_lister: Arc::new(FixedDevices(vec![])),
+        mdns_browser: Arc::new(FakeBrowser::new(vec![])),
+        remote_importer: Arc::new(FailingImporter),
+        config: Arc::new(tokio::sync::RwLock::new(api::ApiConfig::default())),
+        latency_tx: api::new_latency_sender(),
+    };
+    let origins = ["http://console.example".to_string()];
+    let access = usbip_server::api_access::ApiAccess::new(
+        usbip_server::api_access::TokenSource::Fixed("test-token".into()),
+        &[],
+        &origins,
+    )
+    .unwrap();
+    let mut request = axum::http::Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::empty()).unwrap();
+    let response = api::build_router(Arc::new(state), access).oneshot(request).await.unwrap();
+    let cors = response.headers().get("access-control-allow-origin");
+    (response.status(), cors.map(|v| v.to_str().unwrap().to_string()))
+}
+
+const HOST: (&str, &str) = ("host", "127.0.0.1:3241");
+const TOKEN: (&str, &str) = ("authorization", "Bearer test-token");
+
+#[tokio::test]
+async fn only_the_health_check_works_without_a_token() {
+    assert_eq!(request("GET", "/api/health", &[HOST]).await.0, StatusCode::OK);
+    for (method, path) in [
+        ("GET", "/api/status"),
+        ("GET", "/api/devices"),
+        ("GET", "/api/config"),
+        ("PUT", "/api/config"),
+        ("POST", "/api/scan"),
+        ("POST", "/api/scan/tailscale"),
+        ("POST", "/api/connect"),
+        ("POST", "/api/disconnect"),
+        ("GET", "/api/events"),
+        ("GET", "/api/openapi.json"),
+        ("GET", "/api/status?token=test-token"),
+        ("GET", "/nothing"),
+    ] {
+        assert_eq!(request(method, path, &[HOST]).await.0, StatusCode::UNAUTHORIZED, "{path}");
+        let wrong = ("authorization", "Bearer test-tokem");
+        assert_eq!(request(method, path, &[HOST, wrong]).await.0, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(request("GET", "/api/status", &[HOST, TOKEN]).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn other_web_sites_are_turned_away() {
+    for origin in ["http://evil.example", "null", "http://127.0.0.1:3000"] {
+        let headers = [HOST, TOKEN, ("origin", origin)];
+        let refused = (StatusCode::FORBIDDEN, None);
+        assert_eq!(request("GET", "/api/status", &headers).await, refused, "{origin}");
+        assert_eq!(request("GET", "/api/health", &headers).await, refused, "{origin}");
+        assert_eq!(request("OPTIONS", "/api/connect", &headers).await, refused, "{origin}");
+    }
+    // DNS rebinding: the attacker's name points here, and origin and host agree.
+    let rebound = [("host", "evil.example:3241"), TOKEN, ("origin", "http://evil.example:3241")];
+    assert_eq!(request("GET", "/api/status", &rebound).await.0, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(request("GET", "/api/status", &[TOKEN]).await.0, StatusCode::MISDIRECTED_REQUEST);
+}
+
+#[tokio::test]
+async fn allowed_web_sites_get_cors_headers() {
+    let origin = ("origin", "http://console.example");
+    let allowed = Some("http://console.example".to_string());
+    let (status, cors) = request("GET", "/api/status", &[HOST, TOKEN, origin]).await;
+    assert_eq!((status, cors), (StatusCode::OK, allowed.clone()));
+    // Without this the console could not see why it is refused.
+    let (status, cors) = request("GET", "/api/status", &[HOST, origin]).await;
+    assert_eq!((status, cors), (StatusCode::UNAUTHORIZED, allowed.clone()));
+    let method = ("access-control-request-method", "POST");
+    let (status, cors) = request("OPTIONS", "/api/connect", &[HOST, origin, method]).await;
+    assert_eq!((status, cors), (StatusCode::OK, allowed));
+    let own = ("origin", "http://127.0.0.1:3241");
+    assert_eq!(request("GET", "/api/status", &[HOST, TOKEN, own]).await.0, StatusCode::OK);
+}
+
+/// Who may connect is decided on the command line. The API once pretended to
+/// change it.
+#[tokio::test]
+async fn the_configuration_cannot_be_changed() {
+    let router = test_app_with_browser(Arc::new(FakeBrowser::new(vec![])));
+    let request = axum::http::Request::put("/api/config")
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"encryption_enabled":true}"#))
+        .unwrap();
+    let status = router.oneshot(request).await.unwrap().status();
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}

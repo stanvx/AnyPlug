@@ -1,129 +1,120 @@
-//! Windows VHCI backend.
-//!
-//! Uses the usbip-win2 kernel driver (vhci.sys) which registers a
-//! device interface communicated with via IOCTL (`\\.\USBIP-VHCI`).
+//! Talks to the usbip-win2 driver. See `vhci_windows_abi.rs` for the requests
+//! and `vhci_windows_driver.rs` for the behaviour.
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::os::windows::io::AsRawHandle;
+use std::ptr;
 
-use tracing::info;
-use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
-use winapi::um::handleapi::CloseHandle;
+use usbip_core::error::UsbIpResult;
+use winapi::shared::guiddef::GUID;
+use winapi::um::cfgmgr32::{
+    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW,
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CR_BUFFER_SMALL, CR_SUCCESS,
+};
 use winapi::um::ioapiset::DeviceIoControl;
-use winapi::um::winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE};
 
-use usbip_core::error::*;
-use usbip_core::protocol::UsbIpDeviceEntry;
+use super::vhci_windows_abi::{code, INTERFACE_GUID};
+use super::vhci_windows_driver::{Driver, UsbipWin2};
+use super::{DriverStatus, VhciBackend};
 
-use crate::vhci::{VhciBackend, VhciDevice};
+pub(super) fn detect() -> UsbIpResult<Box<dyn VhciBackend>> {
+    Ok(Box::new(UsbipWin2::new(DeviceInterface)?))
+}
 
-const IOCTL_USBIP_VHCI_ATTACH: u32 = 0x220004;
-
-/// Windows VHCI backend using usbip-win2 IOCTL interface.
-pub(super) struct WindowsVhciBackend;
-
-impl VhciBackend for WindowsVhciBackend {
-    fn create_device(
-        &self,
-        entry: &UsbIpDeviceEntry,
-        descriptors: &[u8],
-    ) -> UsbIpResult<VhciDevice> {
-        // Windows has no sysfs-style port allocator; default to port 0.
-        let port = 0u32;
-        let devid = port;
-
-        // Build descriptor block for the driver
-        let desc_block = build_windows_descriptor_block(entry, descriptors);
-
-        // Open device handle
-        let device_path: Vec<u16> =
-            OsStr::new(r"\\.\USBIP-VHCI").encode_wide().chain(std::iter::once(0)).collect();
-
-        let handle = unsafe {
-            CreateFileW(
-                device_path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-
-        if handle == winapi::um::handleapi::INVALID_HANDLE_VALUE {
-            return Err(ErrorKind::NotSupported(
-                r"Cannot open \\.\USBIP-VHCI. Is usbip-win2 driver installed?".into(),
-            )
-            .into());
-        }
-
-        // Build IOCTL input buffer: port, devid, speed, descriptor_block
-        let mut input = Vec::with_capacity(12 + desc_block.len());
-        input.extend_from_slice(&port.to_le_bytes());
-        input.extend_from_slice(&devid.to_le_bytes());
-        input.extend_from_slice(&entry.speed_val().to_le_bytes());
-        input.extend_from_slice(&desc_block);
-
-        let mut bytes_returned: u32 = 0;
-        let result = unsafe {
-            DeviceIoControl(
-                handle,
-                IOCTL_USBIP_VHCI_ATTACH,
-                input.as_ptr() as *mut _,
-                input.len() as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut bytes_returned,
-                std::ptr::null_mut(),
-            )
-        };
-
-        unsafe {
-            CloseHandle(handle);
-        }
-
-        if result == 0 {
-            return Err(ErrorKind::NotSupported("VHCI attach IOCTL failed".into()).into());
-        }
-
-        info!("Windows VHCI: attached device at port {}", port);
-
-        Ok(VhciDevice {
-            port,
-            devid,
-            busid: entry.busid_str().to_string(),
-            vid: entry.vid(),
-            pid: entry.pid(),
-        })
-    }
-
-    fn complete_urb(
-        &self,
-        _devid: u32,
-        _seqnum: u32,
-        _status: i32,
-        _actual_length: u32,
-        _data: &[u8],
-    ) -> UsbIpResult<()> {
-        // IOCTL_USBIP_VHCI_COMPLETE_URB (stub)
-        Ok(())
-    }
-
-    fn cancel_urb(&self, _seqnum: u32, _devid: u32) -> UsbIpResult<()> {
-        Ok(())
-    }
-
-    fn remove_device(&self, _port: u32) -> UsbIpResult<()> {
-        Ok(())
+pub(super) fn status() -> DriverStatus {
+    match UsbipWin2::new(DeviceInterface) {
+        Ok(_) => DriverStatus::Ready,
+        Err(status) => status,
     }
 }
 
-/// Build a Windows-compatible descriptor block from USB descriptors.
-fn build_windows_descriptor_block(_entry: &UsbIpDeviceEntry, descriptors: &[u8]) -> Vec<u8> {
-    // Windows expects: total_length (4 bytes) + raw descriptor tree
-    let mut block = Vec::with_capacity(4 + descriptors.len());
-    block.extend_from_slice(&(descriptors.len() as u32).to_le_bytes());
-    block.extend_from_slice(descriptors);
-    block
+/// The device interface of the virtual host controller.
+///
+/// Opened anew for every request: Windows serializes the requests of one
+/// handle, so an attach that waits for the network would block everything else.
+/// It also survives the driver being reinstalled.
+struct DeviceInterface;
+
+impl Driver for DeviceInterface {
+    fn call(&self, code: u32, request: &[u8], reply_size: usize) -> Result<Vec<u8>, u32> {
+        let device = open()?;
+        let mut request = request.to_vec();
+        let mut reply = vec![0u8; reply_size];
+        let mut returned = 0;
+        // SAFETY: both buffers live through the synchronous call and are
+        // passed with their exact sizes; the handle is open.
+        let ok = unsafe {
+            DeviceIoControl(
+                device.as_raw_handle().cast(),
+                code,
+                request.as_mut_ptr().cast::<c_void>().cast(),
+                request.len() as u32,
+                reply.as_mut_ptr().cast::<c_void>().cast(),
+                reply.len() as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error(&std::io::Error::last_os_error()));
+        }
+        reply.truncate(returned as usize);
+        Ok(reply)
+    }
+}
+
+/// Open the driver, sharing it with other programs.
+fn open() -> Result<File, u32> {
+    let path = interface_path()?;
+    OpenOptions::new().read(true).write(true).open(path).map_err(|e| last_error(&e))
+}
+
+/// The path of the first present device interface.
+fn interface_path() -> Result<String, u32> {
+    let (data1, data2, data3, data4) = INTERFACE_GUID;
+    let mut guid = GUID { Data1: data1, Data2: data2, Data3: data3, Data4: data4 };
+    loop {
+        let mut len = 0;
+        // SAFETY: the pointers are valid, and no device filter is given.
+        let result = unsafe {
+            CM_Get_Device_Interface_List_SizeW(
+                &mut len,
+                &mut guid,
+                ptr::null_mut(),
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if result != CR_SUCCESS {
+            return Err(code::FILE_NOT_FOUND);
+        }
+        let mut list = vec![0u16; len as usize];
+        // SAFETY: as above, and the buffer has the given length.
+        let result = unsafe {
+            CM_Get_Device_Interface_ListW(
+                &mut guid,
+                ptr::null_mut(),
+                list.as_mut_ptr(),
+                len,
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        match result {
+            // The list grew in between.
+            CR_BUFFER_SMALL => continue,
+            CR_SUCCESS => {},
+            _ => return Err(code::FILE_NOT_FOUND),
+        }
+        // NUL separated paths; empty if there is no such device.
+        return match list.split(|&c| c == 0).next() {
+            Some(path) if !path.is_empty() => {
+                String::from_utf16(path).map_err(|_| code::PATH_NOT_FOUND)
+            },
+            _ => Err(code::FILE_NOT_FOUND),
+        };
+    }
+}
+
+fn last_error(e: &std::io::Error) -> u32 {
+    e.raw_os_error().map_or(0, |code| code as u32)
 }

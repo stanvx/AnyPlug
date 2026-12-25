@@ -6,9 +6,6 @@ members = [
     "client/usbip-client",
     "windows",
 ]
-exclude = [
-    "android/rust/usbip-android",
-]
 
 # Windows crate excluded on Linux — use `cargo build --workspace`
 # on Windows or with cross-compilation target.
@@ -29,6 +26,7 @@ byteorder = "1.5"
 zerocopy = "0.8"
 crc32fast = "1.4"
 ring = "0.17"
+snow = { version = "0.10.3", default-features = false, features = ["ring-accelerated", "use-curve25519", "std"] }
 rusb = "0.9"
 mdns-sd = "0.11"
 clap = { version = "4", features = ["derive"] }
@@ -47,8 +45,10 @@ criterion = { version = "0.5", features = ["html_reports"] }
 
 # Cross-platform — used conditionally per-crate with [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-winapi = { version = "0.3", features = ["setupapi", "winusb", "ioapiset", "handleapi", "synchapi", "winbase"] }
+winapi = { version = "0.3", features = ["setupapi", "winusb", "ioapiset", "handleapi", "synchapi", "winbase", "cfgmgr32", "guiddef"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 futures = "0.3"
+socket2 = { version = "0.6", features = ["all"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 chrono = { version = "0.4", features = ["serde"] }
 tower = { version = "0.5", features = ["util"] }

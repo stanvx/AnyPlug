@@ -3,29 +3,20 @@
 import { ReactNode } from 'react';
 import './globals.css';
 import AppLayout from '@/components/Layout';
-import FirstLaunchDialog from '@/components/FirstLaunchDialog';
+import LoginDialog from '@/components/LoginDialog';
 import { useWebSocket } from '@/hooks/useWebSocket';
 import { ServerUrlProvider, useServerUrl } from '@/contexts/ServerUrlContext';
 
-function LayoutInner({ children }: { children: ReactNode }) {
+function Console({ children }: { children: ReactNode }) {
   const { isConnected } = useWebSocket();
-  const { isFirstLaunch } = useServerUrl();
+  return <AppLayout wsConnected={isConnected}>{children}</AppLayout>;
+}
 
-  if (isFirstLaunch) {
-    return (
-      <html lang="en">
-        <body>
-          <FirstLaunchDialog />
-        </body>
-      </html>
-    );
-  }
-
+function LayoutInner({ children }: { children: ReactNode }) {
+  const { loggedIn } = useServerUrl();
   return (
     <html lang="en">
-      <body>
-        <AppLayout wsConnected={isConnected}>{children}</AppLayout>
-      </body>
+      <body>{loggedIn ? <Console>{children}</Console> : <LoginDialog />}</body>
     </html>
   );
 }

@@ -2,7 +2,6 @@ package com.anyplug
 
 import android.os.PowerManager
 import org.junit.Assert.*
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -88,22 +87,13 @@ class AnyPlugServiceWakeLockTest {
         // limitation in the test setup, not in the production code.
     }
 
-    /**
-     * Reference-counted wake lock behavior is tested at the integration
-     * level rather than via Robolectric shadows due to ShadowPowerManager
-     * API changes in Robolectric 4.11+.
-     */
     @Test
-    @Ignore("Requires Robolectric ShadowWakeLock access not available in 4.11")
-    fun `transferWakeLock is reference counted`() {
-        val service = Robolectric.buildService(AnyPlugService::class.java).get()
+    fun `releasing the transfer locks twice is harmless`() {
+        val service = Robolectric.buildService(AnyPlugService::class.java).create().get()
         service.acquireTransferWakeLock()
-        service.acquireTransferWakeLock()
+        assertTrue(service.isTransferWakeLockHeld())
         service.releaseTransferWakeLock()
         service.releaseTransferWakeLock()
-        assertFalse(
-            "Lock should be released after balanced acquire/release",
-            service.isTransferWakeLockHeld(),
-        )
+        assertFalse(service.isTransferWakeLockHeld())
     }
 }

@@ -3,6 +3,7 @@
 import { ReactNode, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { useServerUrl } from '@/contexts/ServerUrlContext';
 import {
   Monitor,
   Radio,
@@ -10,6 +11,7 @@ import {
   Settings,
   Heart,
   Search,
+  LogOut,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -44,6 +46,7 @@ interface LayoutProps {
 
 export default function Layout({ children, wsConnected }: LayoutProps) {
   const pathname = usePathname();
+  const { logOut } = useServerUrl();
   const [dismissed, setDismissed] = useState(false);
   const showBanner = !wsConnected && !dismissed;
 
@@ -95,6 +98,13 @@ export default function Layout({ children, wsConnected }: LayoutProps) {
               {wsConnected ? 'Connected' : 'Disconnected'}
             </span>
           </div>
+          <button
+            onClick={logOut}
+            className="mt-3 flex items-center gap-2 text-xs text-[#8b8fa3] hover:text-white"
+          >
+            <LogOut size={14} />
+            Log out
+          </button>
         </div>
       </aside>
 
@@ -107,10 +117,7 @@ export default function Layout({ children, wsConnected }: LayoutProps) {
               <span>
                 Cannot reach API server |{' '}
                 <button
-                  onClick={() => {
-                    setDismissed(true);
-                    window.location.reload();
-                  }}
+                  onClick={logOut}
                   className="underline hover:text-yellow-300"
                 >
                   Reconfigure

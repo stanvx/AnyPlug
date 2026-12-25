@@ -1,0 +1,18 @@
+# Tests that must run and pass, in this order. Read by the VM and by the
+# host: a listed test without a passing result fails the job.
+list_devices
+connect_unknown_busid
+hid_input
+hid_output
+mass_storage
+cdc_acm
+detach_and_reimport
+import_over_ipv6
+server_killed_while_attached
+client_killed_while_attached
+gadget_unplugged_while_attached
+paired_import
+paired_mass_storage
+paired_plaintext_import
+virtual_gamepad
+hid_latency

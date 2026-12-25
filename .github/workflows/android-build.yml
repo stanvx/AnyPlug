@@ -1,7 +1,8 @@
 # Android APK CI Build
 #
-# Builds AnyPlug phone APK, TV APK, runs lint, and uploads artifacts.
-# Runs on every push to main and pull request.
+# Runs unit tests and lint, builds the phone and TV APKs, uploads artifacts.
+# Runs on every push to main and pull request that touches Android.
+# Every check is blocking. The app is pure Kotlin, so no NDK or Rust is needed.
 # -------------------------------------------------------------------
 name: Android APK Build
 
@@ -18,11 +19,18 @@ on:
       - '.github/workflows/android-build.yml'
   workflow_dispatch:
 
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 env:
   ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
   ANDROID_COMPILE_SDK: 34
   ANDROID_BUILD_TOOLS: 34.0.0
-  ANDROID_CMDLINE_TOOLS: 11076708
 
 jobs:
   build:
@@ -40,55 +48,27 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Set up Android SDK & NDK
-        # Robust sdkmanager detection — path varies across runner images
+      - name: Set up Android SDK
+        # Robust sdkmanager detection: the path varies across runner images
         run: |
-          export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
-          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(ls -d "$ANDROID_SDK_ROOT/cmdline-tools/"*/bin/sdkmanager 2>/dev/null | head -1)
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -path "*/bin/sdkmanager" -print -quit)
           fi
           if [ ! -x "$SDKMANAGER" ]; then
             echo "::error::sdkmanager not found"
             exit 1
           fi
-          echo "Using sdkmanager: $SDKMANAGER"
-          yes | $SDKMANAGER --sdk_root="$ANDROID_SDK_ROOT" --install \
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
             "platforms;android-${ANDROID_COMPILE_SDK}" \
-            "build-tools;${ANDROID_BUILD_TOOLS}" \
-            "ndk;27.0.12077973"
-          # Verify platforms installed
-          if [ ! -d "$ANDROID_SDK_ROOT/platforms/android-${ANDROID_COMPILE_SDK}" ]; then
-            echo "::error::platforms android-${ANDROID_COMPILE_SDK} not found after install"
-            echo "Contents of $ANDROID_SDK_ROOT/platforms/:"
-            ls -la "$ANDROID_SDK_ROOT/platforms/" 2>&1 || echo "(platforms/ missing)"
-            exit 1
-          fi
-          echo "platforms android-${ANDROID_COMPILE_SDK} installed OK"
-
-      - name: Verify NDK install
-        run: |
-          ANDROID_SDK_ROOT="/usr/local/lib/android/sdk"
-          # Find the actual NDK directory — sdkmanager may place it in a version-named subdir
-          NDK_PATH=$(ls -d "$ANDROID_SDK_ROOT/ndk/"* 2>/dev/null | head -1)
-          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
-            echo "::error::NDK not found after sdkmanager install"
-            echo "Contents of $ANDROID_SDK_ROOT/ndk/:"
-            ls -la "$ANDROID_SDK_ROOT/ndk/" 2>&1 || echo "(ndk/ missing)"
-            exit 1
-          fi
-          echo "NDK installed at $NDK_PATH"
-          # Verify build-tools
-          BUILD_TOOLS_PATH="$ANDROID_SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}"
-          if [ ! -d "$BUILD_TOOLS_PATH" ]; then
-            echo "::error::build-tools ${ANDROID_BUILD_TOOLS} not found"
-            ls -la "$ANDROID_SDK_ROOT/build-tools/" 2>&1 || echo "(build-tools/ missing)"
-            exit 1
-          fi
-          echo "build-tools ${ANDROID_BUILD_TOOLS} installed OK"
-          # Write local.properties so AGP can find the SDK and NDK
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
-          echo "ndk.dir=$NDK_PATH" >> android/local.properties
+            "build-tools;${ANDROID_BUILD_TOOLS}"
+          for dir in "platforms/android-${ANDROID_COMPILE_SDK}" "build-tools/${ANDROID_BUILD_TOOLS}"; do
+            if [ ! -d "$ANDROID_HOME/$dir" ]; then
+              echo "::error::$dir is missing after sdkmanager ran"
+              ls -la "$ANDROID_HOME/$(dirname "$dir")" || true
+              exit 1
+            fi
+          done
 
       - name: Grant execute permission for gradlew
         run: chmod +x android/gradlew
@@ -104,22 +84,27 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
+      # Later checks run even if an earlier one failed, so that one run shows
+      # everything that is wrong. Any failure still fails the job.
+      - name: Run unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --continue
+
       - name: Run lint
-        env:
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-          ANDROID_HOME: /usr/local/lib/android/sdk
-        run: cd android && ./gradlew lintDebug --no-daemon
+        if: ${{ !cancelled() }}
+        working-directory: android
+        run: ./gradlew lintDebug --continue
 
       - name: Build phone debug APK
-        env:
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-          ANDROID_HOME: /usr/local/lib/android/sdk
-        run: cd android && ./gradlew :app:assembleDebug
+        if: ${{ !cancelled() }}
+        working-directory: android
+        run: ./gradlew :app:assembleDebug
 
       - name: Decode keystore for release signing
+        if: ${{ !cancelled() }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "No keystore secret available — release APKs will use debug signing"
+            echo "No keystore secret available — release APKs will be unsigned"
           else
             echo "$KEYSTORE_BASE64" | base64 -d > android/anyplug.keystore
             echo "Keystore decoded successfully"
@@ -128,43 +113,78 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
 
       - name: Build phone release APK
+        if: ${{ !cancelled() }}
+        working-directory: android
         env:
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-          ANDROID_HOME: /usr/local/lib/android/sdk
           ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/android/anyplug.keystore
           ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
           ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
           ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
-        run: cd android && ./gradlew :app:assembleRelease
+        run: ./gradlew :app:assembleRelease
 
       - name: Build TV release APK
+        if: ${{ !cancelled() }}
+        working-directory: android
         env:
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-          ANDROID_HOME: /usr/local/lib/android/sdk
           ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/android/anyplug.keystore
           ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
           ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
           ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
-        run: cd android && ./gradlew :tv:assembleRelease
-        continue-on-error: true
+        run: ./gradlew :tv:assembleRelease
+
+      - name: Summarise failures
+        if: ${{ failure() }}
+        working-directory: android
+        # Logs and reports expire; annotations stay readable on the run page.
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+
+          def annotate(title, text):
+              text = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::error title={title}::{text}")
+
+          for path in glob.glob("*/build/test-results/**/*.xml", recursive=True):
+              for case in ET.parse(path).iter("testcase"):
+                  for failure in case.findall("failure") + case.findall("error"):
+                      name = f"{case.get('classname')}.{case.get('name')}"
+                      annotate("Unit test", f"{name}\n{(failure.text or '')[:1500]}")
+
+          for path in glob.glob("*/build/reports/lint-results-*.xml"):
+              for issue in ET.parse(path).iter("issue"):
+                  if issue.get("severity") in ("Error", "Fatal"):
+                      place = issue.find("location")
+                      where = "" if place is None else f"{place.get('file')}:{place.get('line')}"
+                      annotate(f"Lint {issue.get('id')}", f"{where}\n{issue.get('message')}")
+          PY
+
+      - name: Upload reports
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-reports
+          path: |
+            android/*/build/reports/
+            android/*/build/test-results/
+          if-no-files-found: ignore
 
       - name: Upload phone debug APK
         uses: actions/upload-artifact@v4
         with:
           name: anyplug-phone-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload phone release APK
         uses: actions/upload-artifact@v4
         with:
           name: anyplug-phone-release
           path: android/app/build/outputs/apk/release/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload TV release APK
         uses: actions/upload-artifact@v4
         with:
           name: anyplug-tv-release
           path: android/tv/build/outputs/apk/release/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error

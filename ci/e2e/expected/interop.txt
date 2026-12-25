@@ -1,0 +1,13 @@
+# Tests that must run and pass, in this order. Read by the VM and by the
+# host: a listed test without a passing result fails the job.
+control_stock_to_stock
+stock_client_lists_our_server
+stock_client_our_server_hid
+stock_client_is_refused_by_default
+stock_client_our_server_storage
+stock_client_our_server_acm
+our_client_lists_stock_server
+our_client_stock_server_hid
+our_client_stock_server_storage
+our_client_stock_server_acm
+latency_against_reference

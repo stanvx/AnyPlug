@@ -27,7 +27,32 @@ use std::time::Instant;
 use crossbeam::queue::ArrayQueue;
 use tracing::trace;
 
-use crate::urb::UrbBuffer;
+use crate::urb::URB_HEADER_SIZE;
+
+/// A pre-allocated buffer holding one URB message.
+#[derive(Debug)]
+pub struct UrbBuffer {
+    /// Raw bytes for the wire message (header + data).
+    pub buf: Vec<u8>,
+    /// Where the data payload starts within `buf`.
+    pub data_offset: usize,
+    /// Capacity for data in this buffer.
+    pub data_capacity: usize,
+}
+
+impl UrbBuffer {
+    pub fn new(data_capacity: usize) -> Self {
+        Self {
+            buf: vec![0u8; URB_HEADER_SIZE + data_capacity],
+            data_offset: URB_HEADER_SIZE,
+            data_capacity,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.fill(0);
+    }
+}
 
 /// Default minimum number of buffers in the pool.
 pub const DEFAULT_MIN_POOL_SIZE: usize = 1024;

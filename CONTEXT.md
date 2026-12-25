@@ -17,7 +17,8 @@ _Avoid_: Host, exporter, source
 
 **Client**:
 Machine that imports an exported USB device and presents it as locally attached.
-Linux: vhci-hcd. Windows: WinUSB. Android: VHCI module (rooted) or uinput fallback.
+Linux: vhci-hcd. Windows: usbip-win2, installed separately. macOS: our own process, through
+IOUSBHostControllerInterface. Android: vhci-hcd, rooted devices only.
 _Avoid_: Guest, importer, consumer, target
 
 **Device class scope (v1.0)**:
@@ -37,9 +38,8 @@ detection, auto-reconnect. Session persistence is deferred.
 _Avoid_: Resilience, fault tolerance, recovery (too vague)
 
 **Ecosystem integration**:
-Packaging existing binaries for community platforms via native mechanisms
-(RetroPie scriptmodule, Lakka package, Steam Link/Moonlight companion).
-No new code.
+Making the existing binaries installable on community platforms (RetroPie, Lakka,
+a Raspberry Pi next to Moonlight) with `packaging/install.sh`. No new code.
 _Avoid_: Feature development, new UI, protocol changes
 
 **RetroPie / Lakka integration**:
@@ -50,25 +50,25 @@ _Avoid_: "RetroPie support", "Lakka support" (implies new features)
 **Steam Link / Moonlight companion**:
 Streaming-client device (Pi at the TV) runs `usbip-server` to export
 controllers to the gaming PC. The PC runs `usbip-client` to import them.
-Same architecture, deployment-specific packaging.
+Same architecture and installer as anywhere else.
 _Avoid_: "Steam integration" (not a plugin), "Moonlight plugin" (companion service, not a fork)
 
 **Client daemon**:
 Persistent background service — auto-starts on boot, auto-connects,
-survives login/logout. Linux: systemd unit with control socket.
-Windows: Windows Service. Android: foreground service. Required for
-headless ecosystem integrations.
+survives login/logout. Linux only: systemd unit with control socket. Required
+for headless ecosystem integrations.
 _Avoid_: Client service (ambiguous), background mode (too vague)
 
 **Embedded server recipe**:
 Documented procedure for setting up `usbip-server` on a Raspberry Pi/SBC
-as a headless USB-over-network appliance. Stock OS, no custom firmware.
+as a headless USB-over-network appliance: `packaging/install.sh server`. Stock OS,
+no custom firmware.
 Buildroot/Yocto image deferred post-v1.0.
 _Avoid_: CloudHub clone (implies custom firmware), embedded firmware (overstates it)
 
 **Service mode**:
 Headless runtime that survives reboots with no UI after setup.
-Windows Service / Android foreground service / systemd unit.
+Windows Service / Android foreground service / systemd unit / launchd job.
 GUI is a companion, not a replacement.
 _Avoid_: Daemon (Unix-specific), background app (ambiguous)
 
@@ -77,9 +77,27 @@ TCP port carrying raw USB/IP protocol packets — URBs, descriptors,
 isochronous data. The core passthrough data path between server and client.
 _Avoid_: USB port, data port, main port
 
+**State directory**:
+Where an installation keeps its identity key, paired computers and API token.
+Commands and services have to use the same one, so on Linux and macOS both run as
+root.
+_Avoid_: Config directory (settings are elsewhere)
+
+**Pairing**:
+Making a server and a client remember each other's identity key, once, with a
+pairing code. A server serves only paired clients unless it runs with
+`--allow-unpaired`.
+_Avoid_: Confirmation, login, registration
+
+**Session**:
+The authenticated connection of two paired computers, encrypted unless both
+sides chose otherwise ([PROTOCOL.md, section 5](PROTOCOL.md)).
+_Avoid_: Tunnel, secure channel
+
 **API port** (default 3241):
 TCP port for the REST API and WebSocket event stream (latency telemetry,
-connection state). Only active when `--api-port` is set.
+connection state). Only active when `--api-port` is set, on 127.0.0.1 unless
+`--api-bind` is given, and only usable with the API token.
 _Avoid_: Admin port, management port, HTTP port
 
 **mDNS port** (default 5353):

@@ -1,27 +1,122 @@
-//! USB backend trait, `UrbTransferResult`, and default `LibusbBackend`.
+//! The seam between the USB/IP protocol and the USB stack that owns a device.
 //!
-//! Provides the `UsbBackend` trait for platform-agnostic USB device
-//! management and the default libusb-based implementation.
+//! A [`UsbBackend`] enumerates devices and opens them. An open device is a
+//! [`UsbSession`]: URBs are submitted without waiting and completed later, in
+//! any order, from any thread. Nothing in this interface blocks on a transfer,
+//! so an idle interrupt endpoint cannot hold up the rest of the device.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use tracing::warn;
+use std::sync::Arc;
 
-use rusb::{Context, Device, DeviceHandle, UsbContext};
+use usbip_core::error::{UsbIpError, UsbIpResult};
+use usbip_core::protocol::{ExportedDevice, UsbIpDeviceEntry, U16BE, U32BE};
+use usbip_core::urb::{CmdSubmit, IsoPacket, ESHUTDOWN};
+use usbip_core::ErrorKind;
+#[cfg(feature = "desktop")]
+use usbip_core::UsbErrorCode;
 
-use usbip_core::descriptor::{
-    ConfigDescriptor, DeviceDescriptor, EndpointDescriptor, InterfaceDescriptor,
-};
-use usbip_core::error::*;
-use usbip_core::protocol::{UsbIpDeviceEntry, U16BE, U32BE};
-use usbip_core::urb::UsbIpCmdSubmit;
+use crate::hotplug::HotplugSource;
 
-/// Map a libusb (rusb) error onto the platform-neutral [`UsbErrorCode`].
+pub use crate::fake_backend::{FakeBackend, FakeDevice};
+
+/// Enumerates and opens USB devices.
+pub trait UsbBackend: Send + Sync {
+    /// Devices that can be exported, with their interface records.
+    fn list_devices(&self) -> Vec<ExportedDevice>;
+
+    /// Take exclusive ownership of a device.
+    ///
+    /// May block. Dropping the session gives the device back; on error nothing
+    /// may stay claimed.
+    fn open(&self, busid: &str) -> UsbIpResult<Arc<dyn UsbSession>>;
+
+    /// Source of attach and detach events, if the backend has one.
+    fn hotplug_source(&self) -> Option<Box<dyn HotplugSource>> {
+        None
+    }
+}
+
+/// An open device.
+pub trait UsbSession: Send + Sync {
+    /// Start a transfer. Must not block on the transfer itself.
+    ///
+    /// Every failure, including failure to start, is reported through `done`.
+    fn submit(&self, urb: Urb, done: Completion);
+
+    /// Ask for a pending URB to be cancelled.
+    ///
+    /// The URB still completes through its [`Completion`], normally with
+    /// `ECONNRESET`, or with its real result if it finished first. Unknown
+    /// sequence numbers are ignored.
+    fn cancel(&self, seqnum: u32);
+
+    /// Cancel everything, wait for it, and give the device back. May block.
+    /// Later calls do nothing and later submissions fail.
+    fn close(&self);
+}
+
+/// A transfer to perform.
+#[derive(Debug, Clone)]
+pub struct Urb {
+    pub cmd: CmdSubmit,
+    /// Data for OUT transfers.
+    pub data: Vec<u8>,
+    /// Packet layout for isochronous transfers, empty otherwise.
+    pub iso: Vec<IsoPacket>,
+}
+
+/// Result of a transfer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UrbCompletion {
+    /// Zero or a negated Linux errno.
+    pub status: i32,
+    pub actual_length: u32,
+    /// Received data for IN transfers; packets are concatenated for isoch.
+    pub data: Vec<u8>,
+    pub iso: Vec<IsoPacket>,
+}
+
+impl UrbCompletion {
+    /// A completion that transferred nothing.
+    pub fn error(status: i32) -> Self {
+        Self { status, ..Self::default() }
+    }
+}
+
+type CompletionFn = Box<dyn FnOnce(UrbCompletion) + Send>;
+
+/// Delivers the result of one URB, exactly once.
 ///
-/// This is the boundary where the rusb dependency stops — nothing above
-/// `usb_backend.rs` should see `rusb::Error` directly.
-fn map_usb_err(e: rusb::Error) -> UsbIpError {
-    let code = match e {
+/// If a backend drops it unused the URB completes with `ESHUTDOWN`, so a
+/// backend bug cannot leave the remote kernel waiting forever.
+///
+/// The callback runs on the backend's event thread. It must not block and must
+/// not own the [`UsbSession`] it belongs to.
+pub struct Completion(Option<CompletionFn>);
+
+impl Completion {
+    pub fn new(callback: impl FnOnce(UrbCompletion) + Send + 'static) -> Self {
+        Self(Some(Box::new(callback)))
+    }
+
+    pub fn complete(mut self, result: UrbCompletion) {
+        if let Some(callback) = self.0.take() {
+            callback(result);
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if let Some(callback) = self.0.take() {
+            callback(UrbCompletion::error(ESHUTDOWN));
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+/// Map a libusb (rusb) error onto the platform-neutral [`UsbErrorCode`].
+pub(crate) fn usb_error_code(e: rusb::Error) -> UsbErrorCode {
+    match e {
         rusb::Error::Io => UsbErrorCode::Io,
         rusb::Error::InvalidParam => UsbErrorCode::InvalidParam,
         rusb::Error::Access => UsbErrorCode::Access,
@@ -36,357 +131,25 @@ fn map_usb_err(e: rusb::Error) -> UsbIpError {
         rusb::Error::NotSupported => UsbErrorCode::NotSupported,
         rusb::Error::BadDescriptor => UsbErrorCode::BadDescriptor,
         _ => UsbErrorCode::Other,
-    };
-    UsbIpError::from(code)
-}
-
-/// Result of a single URB transfer.
-#[derive(Debug, Clone)]
-pub struct UrbTransferResult {
-    pub status: i32,
-    pub actual_length: u32,
-    pub data: Vec<u8>,
-}
-
-/// Platform-agnostic USB backend trait.
-pub trait UsbBackend: Send + Sync {
-    fn list_devices(&self) -> Vec<UsbIpDeviceEntry>;
-    fn get_device_entry(&self, busid: &str) -> Option<UsbIpDeviceEntry>;
-    fn claim_device(&self, busid: &str) -> UsbIpResult<()>;
-    fn get_descriptor_tree(&self, busid: &str) -> UsbIpResult<Vec<u8>>;
-    fn execute_urb(
-        &self,
-        busid: &str,
-        cmd: &UsbIpCmdSubmit,
-        out_data: &[u8],
-    ) -> UsbIpResult<UrbTransferResult>;
-    fn release_device(&self, busid: &str) -> UsbIpResult<()>;
-}
-
-/// Default backend using libusb (rusb).
-pub struct LibusbBackend {
-    context: Context,
-    /// busid -> (DeviceHandle, claimed)
-    handles: Mutex<HashMap<String, (DeviceHandle<Context>, bool)>>,
-}
-
-impl LibusbBackend {
-    pub fn new() -> UsbIpResult<Self> {
-        let context = Context::new().map_err(map_usb_err)?;
-        Ok(Self { context, handles: Mutex::new(HashMap::new()) })
-    }
-
-    fn find_device(&self, busnum: u8, devnum: u8) -> UsbIpResult<Device<Context>> {
-        let devices = self.context.devices().map_err(map_usb_err)?;
-        for device in devices.iter() {
-            if device.bus_number() == busnum && device.address() == devnum {
-                return Ok(device);
-            }
-        }
-        Err(UsbIpError::from(ErrorKind::DeviceNotFound(format!("bus {} dev {}", busnum, devnum))))
     }
 }
 
-impl UsbBackend for LibusbBackend {
-    fn list_devices(&self) -> Vec<UsbIpDeviceEntry> {
-        let mut devices = Vec::new();
-        let dev_list = match self.context.devices() {
-            Ok(d) => d,
-            Err(e) => {
-                warn!("Failed to enumerate USB devices: {}", e);
-                return devices;
-            },
-        };
-        for device in dev_list.iter() {
-            let desc = match device.device_descriptor() {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            let busnum = device.bus_number();
-            let devnum = device.address();
-            let speed = device.speed() as u32;
-            let busid = format!("{}-{}", busnum, devnum);
-            let path = format!("/sys/bus/usb/devices/{}-{}", busnum, devnum);
-            let mut entry = UsbIpDeviceEntry {
-                path: [0u8; 256],
-                busid: [0u8; 32],
-                busnum: U32BE::new(busnum.into()),
-                devnum: U32BE::new(devnum.into()),
-                speed: U32BE::new(speed),
-                id_vendor: U16BE::new(desc.vendor_id()),
-                id_product: U16BE::new(desc.product_id()),
-                bcd_device: U16BE::new(u16::from(desc.device_version().0)),
-                b_device_class: desc.class_code(),
-                b_device_sub_class: desc.sub_class_code(),
-                b_device_protocol: desc.protocol_code(),
-                b_configuration_value: 0,
-                b_num_configurations: desc.num_configurations(),
-                b_num_interfaces: 0,
-            };
-            let path_bytes = path.as_bytes();
-            let copy_len = path_bytes.len().min(255);
-            entry.path[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
-            let busid_bytes = busid.as_bytes();
-            let copy_len = busid_bytes.len().min(31);
-            entry.busid[..copy_len].copy_from_slice(&busid_bytes[..copy_len]);
-            if let Ok(config) = device.config_descriptor(0) {
-                entry.b_num_interfaces = config.num_interfaces();
-                entry.b_configuration_value = config.number();
-            }
-            devices.push(entry);
-        }
-        devices
-    }
-
-    fn get_device_entry(&self, busid: &str) -> Option<UsbIpDeviceEntry> {
-        let (busnum, devnum) = parse_busid(busid).ok()?;
-        self.list_devices()
-            .into_iter()
-            .find(|d| d.busnum.get() == busnum as u32 && d.devnum.get() == devnum as u32)
-    }
-
-    fn claim_device(&self, busid: &str) -> UsbIpResult<()> {
-        let (busnum, devnum) = parse_busid(busid)?;
-        let device = self.find_device(busnum, devnum)?;
-        let handle = device.open().map_err(map_usb_err)?;
-        let config = device.config_descriptor(0).map_err(map_usb_err)?;
-        for iface_idx in 0..config.num_interfaces() {
-            let iface_num = config
-                .interfaces()
-                .nth(iface_idx as usize)
-                .and_then(|i| i.descriptors().next())
-                .map(|d| d.interface_number());
-            if let Some(num) = iface_num {
-                let _ = handle.detach_kernel_driver(num);
-                handle.claim_interface(num).map_err(map_usb_err)?;
-            }
-        }
-        self.handles.lock().unwrap().insert(busid.to_string(), (handle, true));
-        Ok(())
-    }
-
-    fn get_descriptor_tree(&self, busid: &str) -> UsbIpResult<Vec<u8>> {
-        let (busnum, devnum) = parse_busid(busid)?;
-        let device = self.find_device(busnum, devnum)?;
-        let desc = device.device_descriptor().map_err(map_usb_err)?;
-        let mut tree = Vec::new();
-        tree.extend_from_slice(&device_to_core(&desc).to_bytes());
-        for config_idx in 0..desc.num_configurations() {
-            let config = device.config_descriptor(config_idx).map_err(map_usb_err)?;
-            tree.extend_from_slice(&config_to_core(&config).to_bytes());
-            for iface in config.interfaces() {
-                for iface_desc in iface.descriptors() {
-                    tree.extend_from_slice(&interface_to_core(&iface_desc).to_bytes());
-                    if iface_desc.class_code() == 0x03 {
-                        // HID class-specific descriptor: not exposed as typed
-                        // fields by rusb, so pass the raw bytes through as-is.
-                        let extra = iface_desc.extra();
-                        if !extra.is_empty() {
-                            tree.extend_from_slice(extra);
-                        }
-                    }
-                    for ep_desc in iface_desc.endpoint_descriptors() {
-                        tree.extend_from_slice(&endpoint_to_core(&ep_desc).to_bytes());
-                    }
-                }
-            }
-        }
-        Ok(tree)
-    }
-
-    fn execute_urb(
-        &self,
-        busid: &str,
-        cmd: &UsbIpCmdSubmit,
-        out_data: &[u8],
-    ) -> UsbIpResult<UrbTransferResult> {
-        let handles = self.handles.lock().unwrap();
-        let (handle, _claimed) =
-            handles.get(busid).ok_or_else(|| ErrorKind::DeviceNotFound(busid.into()))?;
-        let ep_addr = cmd.ep_num() as u8;
-        let timeout = std::time::Duration::from_millis(5000);
-        let is_in = cmd.is_in();
-        let is_control = cmd.is_control();
-        if is_control {
-            let setup_packet = cmd.setup;
-            let bm_request_type = setup_packet[0];
-            let b_request = setup_packet[1];
-            let w_value = u16::from_le_bytes([setup_packet[2], setup_packet[3]]);
-            let w_index = u16::from_le_bytes([setup_packet[4], setup_packet[5]]);
-            let w_length = u16::from_le_bytes([setup_packet[6], setup_packet[7]]);
-            if is_in {
-                let mut buf = vec![0u8; w_length as usize];
-                let len = handle
-                    .read_control(bm_request_type, b_request, w_value, w_index, &mut buf, timeout)
-                    .map_err(map_usb_err)?;
-                buf.truncate(len);
-                Ok(UrbTransferResult { status: 0, actual_length: len as u32, data: buf })
-            } else {
-                let len = handle
-                    .write_control(bm_request_type, b_request, w_value, w_index, out_data, timeout)
-                    .map_err(map_usb_err)?;
-                Ok(UrbTransferResult { status: 0, actual_length: len as u32, data: Vec::new() })
-            }
-        } else if is_in {
-            let max_size = cmd.data_len().max(512) as usize;
-            let mut buf = vec![0u8; max_size];
-            let len = handle.read_bulk(ep_addr, &mut buf, timeout).map_err(map_usb_err)?;
-            buf.truncate(len);
-            Ok(UrbTransferResult { status: 0, actual_length: len as u32, data: buf })
-        } else {
-            let len = handle.write_bulk(ep_addr, out_data, timeout).map_err(map_usb_err)?;
-            Ok(UrbTransferResult { status: 0, actual_length: len as u32, data: Vec::new() })
-        }
-    }
-
-    fn release_device(&self, busid: &str) -> UsbIpResult<()> {
-        let mut handles = self.handles.lock().unwrap();
-        if let Some((handle, _)) = handles.remove(busid) {
-            let device = handle.device();
-            if let Ok(config) = device.active_config_descriptor() {
-                for iface in config.interfaces() {
-                    for desc in iface.descriptors() {
-                        let num = desc.interface_number();
-                        let _ = handle.release_interface(num);
-                        let _ = handle.attach_kernel_driver(num);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
+#[cfg(all(feature = "desktop", any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn is_root() -> bool {
+    // SAFETY: takes no arguments and cannot fail.
+    unsafe { libc::geteuid() == 0 }
 }
 
-/// Adapt a `rusb::DeviceDescriptor` to core's descriptor type so wire
-/// serialization goes through `usbip_core::descriptor` instead of being
-/// hand-rolled here.
-fn device_to_core(desc: &rusb::DeviceDescriptor) -> DeviceDescriptor {
-    let usb_ver = desc.usb_version();
-    DeviceDescriptor {
-        b_length: desc.length(),
-        b_descriptor_type: desc.descriptor_type(),
-        bcd_usb: (usb_ver.0 as u16) << 8 | usb_ver.1 as u16,
-        b_device_class: desc.class_code(),
-        b_device_sub_class: desc.sub_class_code(),
-        b_device_protocol: desc.protocol_code(),
-        b_max_packet_size0: desc.max_packet_size(),
-        id_vendor: desc.vendor_id(),
-        id_product: desc.product_id(),
-        bcd_device: u16::from(desc.device_version().0),
-        i_manufacturer: desc.manufacturer_string_index().unwrap_or(0),
-        i_product: desc.product_string_index().unwrap_or(0),
-        i_serial_number: desc.serial_number_string_index().unwrap_or(0),
-        b_num_configurations: desc.num_configurations(),
-    }
+#[cfg(feature = "desktop")]
+pub(crate) fn map_usb_err(e: rusb::Error) -> UsbIpError {
+    UsbIpError::from(usb_error_code(e))
 }
 
-fn config_to_core(config: &rusb::ConfigDescriptor) -> ConfigDescriptor {
-    let bm_attributes = if config.self_powered() { 0x40 } else { 0 }
-        | if config.remote_wakeup() { 0x20 } else { 0 };
-    ConfigDescriptor {
-        b_length: config.length(),
-        b_descriptor_type: config.descriptor_type(),
-        w_total_length: config.total_length(),
-        b_num_interfaces: config.num_interfaces(),
-        b_configuration_value: config.number(),
-        i_configuration: config.description_string_index().unwrap_or(0),
-        bm_attributes,
-        b_max_power: config.max_power() as u8,
-    }
+pub(crate) fn device_not_found(busid: &str) -> UsbIpError {
+    UsbIpError::from(ErrorKind::DeviceNotFound(busid.into()))
 }
 
-fn interface_to_core(iface_desc: &rusb::InterfaceDescriptor) -> InterfaceDescriptor {
-    InterfaceDescriptor {
-        b_length: iface_desc.length(),
-        b_descriptor_type: iface_desc.descriptor_type(),
-        b_interface_number: iface_desc.interface_number(),
-        b_alternate_setting: iface_desc.setting_number(),
-        b_num_endpoints: iface_desc.num_endpoints(),
-        b_interface_class: iface_desc.class_code(),
-        b_interface_sub_class: iface_desc.sub_class_code(),
-        b_interface_protocol: iface_desc.protocol_code(),
-        i_interface: iface_desc.description_string_index().unwrap_or(0),
-    }
-}
-
-fn endpoint_to_core(ep_desc: &rusb::EndpointDescriptor) -> EndpointDescriptor {
-    EndpointDescriptor {
-        b_length: ep_desc.length(),
-        b_descriptor_type: ep_desc.descriptor_type(),
-        b_endpoint_address: ep_desc.address(),
-        bm_attributes: ep_desc.transfer_type() as u8,
-        w_max_packet_size: ep_desc.max_packet_size(),
-        b_interval: ep_desc.interval(),
-    }
-}
-
-pub(crate) fn parse_busid(busid: &str) -> UsbIpResult<(u8, u8)> {
-    let parts: Vec<&str> = busid.split('-').collect();
-    if parts.len() < 2 {
-        return Err(UsbIpError::from(ErrorKind::DeviceNotFound(busid.into())));
-    }
-    let busnum: u8 = parts[0].parse().map_err(|_| ErrorKind::DeviceNotFound(busid.into()))?;
-    let devnum: u8 = parts[1].parse().map_err(|_| ErrorKind::DeviceNotFound(busid.into()))?;
-    Ok((busnum, devnum))
-}
-
-// ─── Test Helper: FakeBackend ──────────────────────────────────────────────
-
-/// A fake USB backend that returns a fixed set of devices.
-///
-/// Used in tests for `UsbDeviceManager` and anywhere else that needs
-/// a predictable backend.  Available unconditionally so integration tests
-/// can inject it via `Server::with_backend()`.
-pub struct FakeBackend {
-    devices: Vec<UsbIpDeviceEntry>,
-}
-
-impl FakeBackend {
-    pub fn new(devices: Vec<UsbIpDeviceEntry>) -> Self {
-        Self { devices }
-    }
-}
-
-impl UsbBackend for FakeBackend {
-    fn list_devices(&self) -> Vec<UsbIpDeviceEntry> {
-        self.devices.clone()
-    }
-
-    fn get_device_entry(&self, busid: &str) -> Option<UsbIpDeviceEntry> {
-        self.devices.iter().find(|d| d.busid_str() == busid).cloned()
-    }
-
-    fn claim_device(&self, busid: &str) -> UsbIpResult<()> {
-        if self.devices.iter().any(|d| d.busid_str() == busid) {
-            Ok(())
-        } else {
-            Err(UsbIpError::from(ErrorKind::DeviceNotFound(busid.into())))
-        }
-    }
-
-    fn release_device(&self, _busid: &str) -> UsbIpResult<()> {
-        Ok(())
-    }
-
-    fn get_descriptor_tree(&self, busid: &str) -> UsbIpResult<Vec<u8>> {
-        if self.devices.iter().any(|d| d.busid_str() == busid) {
-            Ok(vec![0x12, 0x01, 0x00, 0x02])
-        } else {
-            Err(UsbIpError::from(ErrorKind::DeviceNotFound(busid.into())))
-        }
-    }
-
-    fn execute_urb(
-        &self,
-        _busid: &str,
-        _cmd: &UsbIpCmdSubmit,
-        _out_data: &[u8],
-    ) -> UsbIpResult<UrbTransferResult> {
-        Ok(UrbTransferResult { status: 0, actual_length: 0, data: Vec::new() })
-    }
-}
-
-/// Helper to create a test `UsbIpDeviceEntry`.
+/// Build a high-speed device record for tests and `--fake-devices`.
 pub fn make_test_entry(busid: &str, vid: u16, pid: u16) -> UsbIpDeviceEntry {
     let mut entry = UsbIpDeviceEntry {
         path: [0u8; 256],
@@ -404,135 +167,7 @@ pub fn make_test_entry(busid: &str, vid: u16, pid: u16) -> UsbIpDeviceEntry {
         b_num_configurations: 1,
         b_num_interfaces: 1,
     };
-    let busid_bytes = busid.as_bytes();
-    let copy_len = busid_bytes.len().min(31);
-    entry.busid[..copy_len].copy_from_slice(&busid_bytes[..copy_len]);
-    let path_str = format!("/sys/bus/usb/devices/{}", busid);
-    let path_bytes = path_str.as_bytes();
-    let copy_len = path_bytes.len().min(255);
-    entry.path[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
+    entry.set_busid(busid);
+    entry.set_path(&format!("/sys/bus/usb/devices/{busid}"));
     entry
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_busid_valid() {
-        let (bus, dev) = parse_busid("3-2").unwrap();
-        assert_eq!(bus, 3);
-        assert_eq!(dev, 2);
-    }
-
-    #[test]
-    fn test_parse_busid_invalid() {
-        assert!(parse_busid("").is_err());
-        assert!(parse_busid("abc").is_err());
-        assert!(parse_busid("3").is_err());
-    }
-
-    #[test]
-    fn test_parse_busid_multidigit() {
-        let (bus, dev) = parse_busid("12-5").unwrap();
-        assert_eq!(bus, 12);
-        assert_eq!(dev, 5);
-    }
-
-    // ── UsbBackend trait shape tests ────────────────────────────────
-
-    #[test]
-    fn test_backend_empty_list() {
-        let backend = FakeBackend::new(vec![]);
-        assert!(backend.list_devices().is_empty());
-    }
-
-    #[test]
-    fn test_backend_returns_list() {
-        let devices =
-            vec![make_test_entry("1-1", 0x046d, 0xc261), make_test_entry("1-2", 0x8087, 0x0024)];
-        let backend = FakeBackend::new(devices.clone());
-        let listed = backend.list_devices();
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].vid(), 0x046d);
-        assert_eq!(listed[0].pid(), 0xc261);
-    }
-
-    #[test]
-    fn test_backend_claim_existing_device() {
-        let devices = vec![make_test_entry("1-1", 0x046d, 0xc261)];
-        let backend = FakeBackend::new(devices);
-        assert!(backend.claim_device("1-1").is_ok());
-    }
-
-    #[test]
-    fn test_backend_claim_nonexistent_device() {
-        let backend = FakeBackend::new(vec![]);
-        let result = backend.claim_device("999-999");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_backend_release_device() {
-        let backend = FakeBackend::new(vec![]);
-        assert!(backend.release_device("1-1").is_ok());
-    }
-
-    #[test]
-    fn test_backend_descriptor_tree_ok() {
-        let devices = vec![make_test_entry("1-1", 0x046d, 0xc261)];
-        let backend = FakeBackend::new(devices);
-        let tree = backend.get_descriptor_tree("1-1").unwrap();
-        assert_eq!(tree[0], 0x12);
-        assert_eq!(tree[1], 0x01);
-    }
-
-    #[test]
-    fn test_backend_descriptor_tree_error() {
-        let backend = FakeBackend::new(vec![]);
-        let result = backend.get_descriptor_tree("999-999");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_backend_execute_urb_ok() {
-        let devices = vec![make_test_entry("1-1", 0x046d, 0xc261)];
-        let backend = FakeBackend::new(devices);
-        let cmd = UsbIpCmdSubmit {
-            seqnum: U32BE::new(1),
-            devid: U32BE::new(1),
-            direction: U32BE::new(0),
-            ep: U32BE::new(0x02),
-            transfer_flags: U32BE::new(0),
-            transfer_buffer_length: U32BE::new(0),
-            start_frame: U32BE::new(0),
-            number_of_packets: U32BE::new(0),
-            interval: U32BE::new(0),
-            setup: [0u8; 8],
-        };
-        let result = backend.execute_urb("1-1", &cmd, &[]).unwrap();
-        assert_eq!(result.status, 0);
-        assert!(result.data.is_empty());
-    }
-
-    #[test]
-    fn test_backend_trait_is_send_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<FakeBackend>();
-    }
-
-    #[test]
-    fn test_get_device_entry_found() {
-        let devices = vec![make_test_entry("1-1", 0x046d, 0xc261)];
-        let backend = FakeBackend::new(devices);
-        let entry = backend.get_device_entry("1-1");
-        assert!(entry.is_some());
-        assert_eq!(entry.unwrap().vid(), 0x046d);
-    }
-
-    #[test]
-    fn test_get_device_entry_not_found() {
-        let backend = FakeBackend::new(vec![]);
-        assert!(backend.get_device_entry("999-999").is_none());
-    }
 }

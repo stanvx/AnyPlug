@@ -1,499 +1,157 @@
 package com.anyplug.server
 
 import android.content.Context
-import android.hardware.usb.*
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
-import kotlinx.coroutines.*
 import com.anyplug.WakeLockManager
-import java.io.InputStream
-import java.io.OutputStream
-import java.net.ServerSocket
+import com.anyplug.pairing.ClientAccess
+import com.anyplug.protocol.UsbIpWire
+import com.anyplug.usbManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.net.Socket
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-
 
 /**
- * Android USB/IP Server — exports locally-connected USB devices.
+ * Exports one locally attached USB device over USB/IP, so that
+ * `usbip attach` on Linux or usbip-win2 on Windows can import it.
  *
- * Uses Android's USB Host API to claim a USB device and proxy all
- * USB transfers (bulk, control, interrupt) over TCP using the
- * USB/IP protocol.
- *
- * Protocol reference: see PROTOCOL.md
+ * An instance shares once: [start] runs until [stop] is called, the device
+ * is unplugged, or an error occurs.
  */
 class UsbIpServer(
     private val context: Context,
     private val deviceFilter: UsbDeviceFilter,
+    private val access: ClientAccess,
     private val wakeLockManager: WakeLockManager? = null,
-    private val port: Int = DEFAULT_PORT
+    private val port: Int = DEFAULT_PORT,
 ) {
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var serverSocket: ServerSocket? = null
-    private var deviceConnection: UsbDeviceConnection? = null
-    private var claimedDevice: UsbDevice? = null
-    @Volatile
-    private var running = false
-    private val connectionLock = Any()
-    private val clientSockets = mutableListOf<Socket>()
-
     data class UsbDeviceFilter(val vendorId: Int, val productId: Int)
 
-    companion object {
-        const val DEFAULT_PORT = 3240
-        const val USBIP_VERSION = 0x0111
-        private const val TAG = "UsbIpServer"
-        // Protocol commands
-        const val OP_REQ_DEVLIST  = 0x8003
-        const val OP_REP_DEVLIST  = 0x0005
-        const val OP_REQ_IMPORT   = 0x8006
-        const val OP_REP_IMPORT   = 0x0007
-        const val USBIP_CMD_SUBMIT = 0x0001
-        const val USBIP_RET_SUBMIT = 0x0003
-        const val USBIP_RET_UNLINK = 0x0002
-    }
+    private val lock = Any()
+    private var stopped = false
+    private var listener: UsbIpListener? = null
 
-    suspend fun start() {
-        running = true
-        val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
-
-        // Find and claim the target device
-        claimedDevice = findDevice(usbManager)
-            ?: throw IllegalStateException(
-                "Device (VID:${deviceFilter.vendorId.toString(16)} " +
-                "PID:${deviceFilter.productId.toString(16)}) not found. " +
-                "Was it unplugged?"
-            )
-
-        @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
-        deviceConnection = claimDevice(usbManager, claimedDevice!!)
-            ?: throw IllegalStateException(
-                "Failed to claim device (VID:${deviceFilter.vendorId.toString(16)} " +
-                "PID:${deviceFilter.productId.toString(16)}). " +
-                "If it is a mass-storage device, unmount it in Android Settings first."
-            )
-
-        // Start TCP server. SO_REUSEADDR lets us rebind to the same port
-        // immediately after a previous server's socket closed (Linux holds
-        // closed sockets in TIME_WAIT for ~60s by default; without this
-        // option the user sees "bind failed: EADDRINUSE" on retry).
-        serverSocket = ServerSocket().apply {
-            reuseAddress = true
-            bind(java.net.InetSocketAddress(port))
-        }
-
+    /**
+     * Claim the device and serve clients. Suspends for as long as the device
+     * is shared and returns normally after [stop] or an unplug.
+     *
+     * @param onSharing called once clients can connect, with the bus ID they need
+     */
+    suspend fun start(onSharing: (busId: String) -> Unit = {}) = withContext(Dispatchers.IO) {
+        val usbManager = context.usbManager
+        val device = findDevice(usbManager)
+        val backend = openBackend(usbManager, device)
         try {
-            while (running) {
-                val client = withContext(Dispatchers.IO) {
-                    serverSocket?.accept()
-                } ?: break
-
-                scope.launch {
-                    handleClient(client, usbManager)
-                }
+            val listener = UsbIpListener(port, backend, backend::describe, access, hooks())
+            val live = synchronized(lock) {
+                if (!stopped) this@UsbIpServer.listener = listener
+                !stopped
+            }
+            if (live) {
+                listener.bind()
+                onSharing(backend.describe().record.busId)
+                listener.serve()
             }
         } finally {
-            synchronized(connectionLock) {
-                serverSocket?.close()
-                serverSocket = null
-            }
+            backend.close()
         }
     }
 
+    /** Disconnect clients and stop sharing. Returns immediately; [start] does the cleanup. */
     fun stop() {
-        running = false
-        // Close server socket — unblocks accept() so no new clients connect
-        synchronized(connectionLock) {
-            serverSocket?.close()
-            serverSocket = null
-            // Close all client sockets — unblocks readExact() in their urbLoop
-            clientSockets.forEach {
-                runCatching { it.close() }
-            }
-            clientSockets.clear()
+        val current = synchronized(lock) {
+            stopped = true
+            listener
         }
-        // Cancel coroutines (takes effect at suspension points like withContext)
-        scope.cancel()
-        // Release USB device connection
-        releaseDevice()
+        current?.close()
     }
 
-    private fun findDevice(manager: UsbManager): UsbDevice? {
-        for ((_, device) in manager.deviceList) {
-            if (device.vendorId == deviceFilter.vendorId &&
-                device.productId == deviceFilter.productId) {
-                return device
-            }
-        }
-        return null
+    /** Disconnect everybody whom [access] does not allow any more. */
+    fun endDisallowed() {
+        synchronized(lock) { listener }?.endDisallowed()
     }
 
-    private fun claimDevice(manager: UsbManager, device: UsbDevice): UsbDeviceConnection? {
+    private fun findDevice(manager: UsbManager): UsbDevice =
+        manager.deviceList.values.firstOrNull {
+            it.vendorId == deviceFilter.vendorId && it.productId == deviceFilter.productId
+        } ?: throw IOException("USB device ${filterText()} is no longer connected.")
+
+    private fun openBackend(manager: UsbManager, device: UsbDevice): AndroidUsbBackend {
         if (!manager.hasPermission(device)) {
-            Log.w(TAG, "No USB permission for ${device.productName}")
-            return null
+            throw IOException("Allow AnyPlug to use this USB device, then share it again.")
         }
-
-        val connection = manager.openDevice(device) ?: return null
-
-        // Claim all interfaces. The force=true flag attempts to detach
-        // any kernel driver (e.g. usb-storage for mass storage devices).
-        // NOTE: On some devices, mass storage interfaces cannot be claimed
-        // without first unmounting the filesystem in Android Settings.
-        for (i in 0 until device.interfaceCount) {
-            val iface = device.getInterface(i)
-            if (!connection.claimInterface(iface, true)) {
-                Log.e(TAG, "Failed to claim interface $i on ${device.productName} " +
-                    "(class=0x${device.deviceClass.toString(16)}, " +
-                    "subclass=0x${device.deviceSubclass.toString(16)})")
-                // Release any interfaces successfully claimed before the failure
-                for (j in 0 until i) {
-                    connection.releaseInterface(device.getInterface(j))
-                }
-                connection.close()
-                return null
-            }
-        }
-
-        return connection
+        val connection = manager.openDevice(device)
+            ?: throw IOException("Android could not open USB device ${filterText()}.")
+        return AndroidUsbBackend.open(
+            device = device,
+            connection = connection,
+            isAttached = { manager.deviceList.containsKey(device.deviceName) },
+            onDeviceLost = ::stop,
+            onTransferThread = ::raisePriority,
+        )
     }
 
-    private fun releaseDevice() {
-        val conn: UsbDeviceConnection
-        val device: UsbDevice
-        synchronized(connectionLock) {
-            // `synchronized` is inline — return exits releaseDevice()
-            conn = deviceConnection ?: return
-            device = claimedDevice ?: return
-            deviceConnection = null
-            claimedDevice = null
-        }
-        for (i in 0 until device.interfaceCount) {
-            conn.releaseInterface(device.getInterface(i))
-        }
-        conn.close()
-    }
+    private fun filterText(): String =
+        "%04x:%04x".format(deviceFilter.vendorId, deviceFilter.productId)
 
-    // ─── Client Handler ──────────────────────────────────────
+    private fun hooks() = UsbIpListener.Hooks(
+        onClientConnected = { wakeLockManager?.acquireTransferWakeLock() },
+        onClientDisconnected = { wakeLockManager?.releaseTransferWakeLock() },
+        onTransferThread = ::raisePriority,
+        configureSocket = ::detectDeadPeers,
+        log = { Log.i(TAG, it) },
+    )
 
-    private suspend fun handleClient(socket: Socket, usbManager: UsbManager) {
-        val input = socket.getInputStream()
-        val output = socket.getOutputStream()
-
-        synchronized(connectionLock) {
-            clientSockets.add(socket)
-        }
-
+    /** These threads only shuttle small messages, so they are safe to run ahead of the UI. */
+    private fun raisePriority() {
         try {
-            // Read USB/IP header (8 bytes)
-            val headerBuf = ByteArray(8)
-            if (!readExact(input, headerBuf)) return
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "could not raise thread priority", e)
+        }
+    }
 
-            val command = ByteBuffer.wrap(headerBuf).order(ByteOrder.BIG_ENDIAN).getShort(2).toInt() and 0xFFFF
-
-            when (command) {
-                OP_REQ_DEVLIST -> handleDevList(output)
-                OP_REQ_IMPORT -> handleImport(input, output)
+    /**
+     * Notice a client that vanished without closing the connection, for
+     * example by leaving Wi-Fi range, within about 25 seconds. Until then the
+     * device counts as busy and nobody can import it again. On Android 9 and
+     * older only the default keepalive applies, which takes about two hours;
+     * sharing the device again clears it sooner.
+     */
+    private fun detectDeadPeers(socket: Socket) {
+        try {
+            socket.keepAlive = true
+            // Before Android 10 the descriptor below is the socket's own rather
+            // than a duplicate, and closing it would close the connection.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+            ParcelFileDescriptor.fromSocket(socket).use { pfd ->
+                val fd = pfd.fileDescriptor
+                Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPIDLE, 10)
+                Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPINTVL, 5)
+                Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPCNT, 3)
+                Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_USER_TIMEOUT, 25_000)
             }
         } catch (e: Exception) {
-            e.printStackTrace()
-        } finally {
-            socket.close()
-            synchronized(connectionLock) {
-                clientSockets.remove(socket)
-            }
+            // Only slows down recovery from a dead peer.
+            Log.w(TAG, "could not tune keepalive", e)
         }
     }
 
-    private fun handleDevList(output: OutputStream) {
-        val device = claimedDevice ?: return
+    companion object {
+        const val DEFAULT_PORT = UsbIpWire.DEFAULT_PORT
+        private const val TAG = "UsbIpServer"
 
-        // Build device entry (simplified)
-        val entry = buildDeviceEntry(device)
-
-        // Send OP_REP_DEVLIST
-        val reply = ByteArray(8 + 4 + entry.size) // header + ndev + entry
-        val buf = ByteBuffer.wrap(reply).order(ByteOrder.BIG_ENDIAN)
-        buf.putShort(USBIP_VERSION.toShort())
-        buf.putShort(OP_REP_DEVLIST.toShort())
-        buf.putInt(0) // status = success
-        buf.putInt(1) // ndev = 1
-        buf.put(entry)
-
-        output.write(reply)
-        output.flush()
-    }
-
-    private fun handleImport(input: InputStream, output: OutputStream) {
-        // Read busid (32 bytes)
-        val busidBuf = ByteArray(32)
-        if (!readExact(input, busidBuf)) return
-
-        // Send OP_REP_IMPORT with device entry + descriptor tree
-        val device = claimedDevice ?: return
-        val entry = buildDeviceEntry(device)
-        val descriptors = getRawDescriptors(device)
-
-        val replyHeader = ByteArray(8)
-        val headerBuf = ByteBuffer.wrap(replyHeader).order(ByteOrder.BIG_ENDIAN)
-        headerBuf.putShort(USBIP_VERSION.toShort())
-        headerBuf.putShort(OP_REP_IMPORT.toShort())
-        headerBuf.putInt(0) // status = success
-
-        output.write(replyHeader)
-        output.write(entry)
-        output.write(descriptors)
-        output.flush()
-
-        // Enter URB forwarding loop
-        urbLoop(input, output, device)
-    }
-
-    // ─── URB Forwarding Loop ─────────────────────────────────
-
-    private fun urbLoop(input: InputStream, output: OutputStream, device: UsbDevice) {
-        val headerBuf = ByteArray(8)
-        val conn = synchronized(connectionLock) { deviceConnection } ?: return
-
-        while (running) {
-            if (!readExact(input, headerBuf)) break
-
-            val buf = ByteBuffer.wrap(headerBuf).order(ByteOrder.BIG_ENDIAN)
-            val command = buf.getShort(2).toInt() and 0xFFFF
-
-            if (command != USBIP_CMD_SUBMIT) break
-
-            // Acquire transfer wake lock before reading URB data
-            wakeLockManager?.acquireTransferWakeLock()
-
-            try {
-                // Read CMD_SUBMIT header (48 bytes)
-                val cmdBuf = ByteArray(48)
-                if (!readExact(input, cmdBuf)) break
-
-                val cmd = ByteBuffer.wrap(cmdBuf).order(ByteOrder.BIG_ENDIAN)
-                val seqnum = cmd.getInt(0)
-                val devid = cmd.getInt(4)
-                val direction = cmd.getInt(8)
-                val ep = cmd.getInt(12)
-                val flags = cmd.getInt(16)
-                val dataLen = cmd.getInt(20)
-                val setup = ByteArray(8)
-                cmd.position(36)
-                cmd.get(setup)
-
-                // Read data for OUT transfers
-                val outData = ByteArray(dataLen)
-                if (direction == 0 && dataLen > 0) { // OUT
-                    if (!readExact(input, outData)) break
-                }
-
-                // Execute URB on real device
-                try {
-                    val (status, actualLen, inData) = executeUrb(
-                        conn, device, ep, direction, flags, dataLen, setup, outData
-                    )
-
-                    // Send RET_SUBMIT
-                    val retBuf = buildRetSubmit(seqnum, devid, direction, ep, status, actualLen, setup, inData)
-                    output.write(retBuf)
-                    output.flush()
-                } catch (e: Exception) {
-                    // Send error RET_SUBMIT
-                    val retBuf = buildRetSubmit(seqnum, devid, direction, ep, -5 /* -EIO */, 0, setup, ByteArray(0))
-                    output.write(retBuf)
-                    output.flush()
-                }
-            } finally {
-                // Release transfer wake lock after URB completes
-                wakeLockManager?.releaseTransferWakeLock()
-            }
-        }
-    }
-
-    private fun executeUrb(
-        conn: UsbDeviceConnection,
-        device: UsbDevice,
-        epAddr: Int,
-        direction: Int,
-        flags: Int,
-        dataLen: Int,
-        setup: ByteArray,
-        outData: ByteArray
-    ): Triple<Int, Int, ByteArray> {
-        val epNumber = epAddr and 0x0F
-        val isIn = (direction != 0) || ((flags and 0x0200) != 0) || ((epAddr and 0x80) != 0)
-
-        // Control transfers and Endpoint 0 must be handled via controlTransfer directly,
-        // as Android's UsbDevice.getInterface().getEndpoint() does not expose endpoint 0.
-        if (epNumber == 0 || isControlTransfer(setup)) {
-            val bmRequestType = setup[0].toInt() and 0xFF
-            val bRequest = setup[1].toInt() and 0xFF
-            val wValue = ((setup[2].toInt() and 0xFF) or ((setup[3].toInt() and 0xFF) shl 8))
-            val wIndex = ((setup[4].toInt() and 0xFF) or ((setup[5].toInt() and 0xFF) shl 8))
-            val wLength = ((setup[6].toInt() and 0xFF) or ((setup[7].toInt() and 0xFF) shl 8))
-
-            val isControlIn = ((bmRequestType and 0x80) != 0) || (direction != 0)
-            return if (isControlIn) {
-                val buf = ByteArray(wLength)
-                val len = conn.controlTransfer(bmRequestType, bRequest, wValue, wIndex, buf, wLength, 5000)
-                if (len >= 0) {
-                    Triple(0, len, if (len > 0) buf.copyOf(len) else ByteArray(0))
-                } else {
-                    Triple(-5 /* -EIO */, 0, ByteArray(0))
-                }
-            } else {
-                val len = conn.controlTransfer(bmRequestType, bRequest, wValue, wIndex, outData, outData.size, 5000)
-                if (len >= 0) {
-                    Triple(0, len, ByteArray(0))
-                } else {
-                    Triple(-5 /* -EIO */, 0, ByteArray(0))
-                }
-            }
-        }
-
-        // Non-control transfer: look up the interface endpoint
-        val endpoint = findEndpoint(device, epAddr, isIn)
-            ?: return Triple(-19 /* -ENODEV */, 0, ByteArray(0))
-
-        return if (isIn) {
-            // Bulk/Interrupt IN
-            val maxSize = maxOf(dataLen, endpoint.maxPacketSize)
-            val buf = ByteArray(maxSize)
-            val len = conn.bulkTransfer(endpoint, buf, maxSize, 5000)
-            if (len >= 0) {
-                Triple(0, len, if (len > 0) buf.copyOf(len) else ByteArray(0))
-            } else {
-                Triple(-5 /* -EIO */, 0, ByteArray(0))
-            }
-        } else {
-            // Bulk/Interrupt OUT
-            val len = conn.bulkTransfer(endpoint, outData, outData.size, 5000)
-            if (len >= 0) {
-                Triple(0, len, ByteArray(0))
-            } else {
-                Triple(-5 /* -EIO */, 0, ByteArray(0))
-            }
-        }
-    }
-
-    private fun findEndpoint(device: UsbDevice, epAddr: Int, isIn: Boolean): UsbEndpoint? {
-        val targetAddr = if (isIn) (epAddr or 0x80) else (epAddr and 0x7F)
-        for (i in 0 until device.interfaceCount) {
-            val iface = device.getInterface(i)
-            for (j in 0 until iface.endpointCount) {
-                val ep = iface.getEndpoint(j)
-                if (ep.address == epAddr || ep.address == targetAddr) return ep
-            }
-        }
-        return null
-    }
-
-    private fun isControlTransfer(setup: ByteArray): Boolean {
-        return setup.any { it != 0.toByte() }
-    }
-
-    // ─── Wire Format Builders ────────────────────────────────
-
-    private fun buildDeviceEntry(device: UsbDevice): ByteArray {
-        val entry = ByteBuffer.allocate(312).order(ByteOrder.BIG_ENDIAN)
-
-        // Path (256 bytes, null-padded)
-        val path = "/sys/bus/usb/devices/${device.deviceName}".toByteArray()
-        entry.put(path.copyOf(256))
-
-        // Busid (32 bytes, null-padded)
-        val busid = "${device.deviceId}".toByteArray()
-        entry.put(busid.copyOf(32))
-
-        // Rest of fields
-        entry.putInt(device.deviceId) // busnum (offset 288)
-        entry.putInt(device.deviceId) // devnum (offset 292)
-        entry.putInt(2) // speed: 2 = full speed (offset 296)
-        entry.putShort(device.vendorId.toShort()) // idVendor (offset 300)
-        entry.putShort(device.productId.toShort()) // idProduct (offset 302)
-        entry.putShort(0) // bcdDevice (offset 304)
-        entry.put(device.deviceClass.toByte()) // bDeviceClass (offset 306)
-        entry.put(device.deviceSubclass.toByte()) // bDeviceSubClass (offset 307)
-        entry.put(device.deviceProtocol.toByte()) // bDeviceProtocol (offset 308)
-        entry.put(0) // bConfigurationValue (offset 309)
-        entry.put(device.configurationCount.toByte()) // bNumConfigurations (offset 310)
-        entry.put(device.interfaceCount.toByte()) // bNumInterfaces (offset 311)
-
-        return entry.array()
-    }
-
-    private fun getRawDescriptors(device: UsbDevice): ByteArray {
-        val raw = synchronized(connectionLock) { deviceConnection?.rawDescriptors }
-        if (raw != null && raw.isNotEmpty()) {
-            return raw
-        }
-
-        // Fallback minimal descriptor tree if rawDescriptors is unavailable
-        val tree = ByteArray(18)
-        val buf = ByteBuffer.wrap(tree).order(ByteOrder.LITTLE_ENDIAN)
-
-        // Device descriptor (18 bytes)
-        buf.put(18.toByte()) // bLength
-        buf.put(1.toByte())  // bDescriptorType (DEVICE)
-        buf.putShort(0x0200.toShort()) // bcdUSB 2.0
-        buf.put(device.deviceClass.toByte())
-        buf.put(device.deviceSubclass.toByte())
-        buf.put(device.deviceProtocol.toByte())
-        buf.put(64.toByte()) // bMaxPacketSize0
-        buf.putShort(device.vendorId.toShort())
-        buf.putShort(device.productId.toShort())
-        buf.putShort(0.toShort()) // bcdDevice
-        buf.put(0.toByte()) // iManufacturer
-        buf.put(0.toByte()) // iProduct
-        buf.put(0.toByte()) // iSerialNumber
-        buf.put(device.configurationCount.toByte())
-
-        return tree
-    }
-
-    private fun buildRetSubmit(
-        seqnum: Int, devid: Int, direction: Int, ep: Int,
-        status: Int, actualLen: Int, setup: ByteArray, inData: ByteArray
-    ): ByteArray {
-        // USB/IP header (8 bytes) + RET_SUBMIT struct (44 bytes) + data
-        val retBuf = ByteBuffer.allocate(8 + 44 + inData.size).order(ByteOrder.BIG_ENDIAN)
-
-        // USB/IP header
-        retBuf.putShort(USBIP_VERSION.toShort())
-        retBuf.putShort(USBIP_RET_SUBMIT.toShort())
-        retBuf.putInt(0) // status
-
-        // RET_SUBMIT struct
-        retBuf.putInt(seqnum)
-        retBuf.putInt(devid)
-        val isRetIn = (direction != 0) || ((ep and 0x80) != 0)
-        retBuf.putInt(if (isRetIn) (1 or 0x0200) else 0)
-        retBuf.putInt(ep)
-        retBuf.putInt(status)
-        retBuf.putInt(actualLen)
-        retBuf.putInt(0) // start_frame
-        retBuf.putInt(0) // number_of_packets
-        retBuf.putInt(if (status == 0) 0 else 1) // error_count
-        retBuf.put(setup)
-
-        // Data (if IN and success)
-        if (inData.isNotEmpty()) {
-            retBuf.put(inData)
-        }
-
-        return retBuf.array()
-    }
-
-    // ─── I/O Helpers ─────────────────────────────────────────
-
-    private fun readExact(input: InputStream, buf: ByteArray): Boolean {
-        var offset = 0
-        while (offset < buf.size) {
-            val n = input.read(buf, offset, buf.size - offset)
-            if (n < 0) return false
-            offset += n
-        }
-        return true
+        // Values from linux/tcp.h, which OsConstants does not cover.
+        private const val TCP_KEEPIDLE = 4
+        private const val TCP_KEEPINTVL = 5
+        private const val TCP_KEEPCNT = 6
+        private const val TCP_USER_TIMEOUT = 18
     }
 }

@@ -1,19 +1,16 @@
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
-    id("org.mozilla.rust-android-gradle.rust-android")
 }
 
 android {
     namespace = "com.anyplug.core"
     compileSdk = 34
-    ndkVersion = "27.0.12077973"
 
     defaultConfig {
-        minSdk = 21
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
-        }
+        // UsbRequest.queue(ByteBuffer) and requestWait(timeout) arrived in 26.
+        minSdk = 26
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     compileOptions {
@@ -24,13 +21,11 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
-}
 
-cargo {
-    module = "../rust/usbip-android"
-    libname = "usbip_android"
-    targets = listOf("arm64", "x86_64")
-    profile = "release"
+    lint {
+        // Put the findings in the build log, not only in a report file.
+        textReport = true
+    }
 }
 
 dependencies {
@@ -52,6 +47,10 @@ dependencies {
     // DataStore preferences — last-known-good server cache.
     // Must be 'api' so AnyPlugService can read/write directly.
     api("androidx.datastore:datastore-preferences:1.0.0")
+
+    // X25519 for the pairing, which older versions of Android lack. Apache 2.0, maintained by Google; R8 keeps the few classes
+    // that are used.
+    implementation("com.google.crypto.tink:tink-android:1.15.0")
 
     // Notification support (foreground service)
     implementation("androidx.core:core:1.12.0")

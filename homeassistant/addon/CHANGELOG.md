@@ -5,7 +5,18 @@ All notable changes to the AnyPlug Home Assistant add-on are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] — 2026-06-14
+## [Unreleased]
+
+### Changed
+
+- Only paired computers may use the devices. The log shows a pairing code after
+  a start; `allow_unpaired` restores the old behaviour.
+- The add-on downloads the released server instead of compiling it, which could
+  not work. It needs an AnyPlug release later than v0.5.1.
+- Only `amd64` and `aarch64`. No privileges besides access to USB devices.
+- `metrics_port` works.
+
+## [0.1.0] - 2026-06-14
 
 ### Added
 

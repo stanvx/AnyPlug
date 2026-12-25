@@ -1,588 +1,384 @@
-//! AnyPlug — Windows application.
+//! AnyPlug for Windows: the window, the command line, and the service.
 //!
-//! Entry point for the CLI (`serve`, `connect`) and GUI (`gui`) modes.
-//! When run without a subcommand, defaults to launching the system tray GUI.
+//! Started without a command it opens the window.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![allow(unused_imports)] // workspace deps imported for future use
+// A console program on purpose. Shells do not wait for a windowed one, and
+// Ctrl-C would not reach it, so devices could not be detached. The window hides
+// the console instead, see `hide_own_console`.
 
-#[macro_use]
-extern crate windows_service;
-
-use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-
+use tracing_subscriber::EnvFilter;
+use usbip_core::device_id::DeviceId;
 use usbip_core::error::UsbIpError;
+use usbip_core::keyring::{Keyring, Role};
+use usbip_core::pairing_code::PairingCode;
+use usbip_server::{pairing_cli, ServerConfig};
 
-mod actions;
+mod connect;
+mod gui;
+mod remote;
+mod service;
+mod share_state;
+mod sharing;
 mod windows_usb;
 
-// ---------------------------------------------------------------------------
-// CLI
-// ---------------------------------------------------------------------------
-
 #[derive(Parser)]
-#[command(name = "anyplug")]
-#[command(about = "AnyPlug — Share or use USB devices over the network")]
-#[command(long_about = "\
-AnyPlug Windows application for USB/IP device sharing.\n\
-\n  serve   — Start the USB/IP server to export local USB devices\n\
-  connect — Connect to a remote USB/IP server and import a device\n\
-  gui     — Launch the system-tray GUI (default)")]
+#[command(name = "anyplug", version, about = "Share or use USB devices over the network")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
-
-    /// Path to configuration file
-    #[arg(short, long, global = true)]
-    config: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the USB/IP server — exports local USB devices to the network
-    #[command(aliases = ["s"])]
+    /// Share USB devices of this computer
+    #[command(alias = "s")]
     Serve {
-        /// Bind address (default: 0.0.0.0)
-        #[arg(short, long, default_value = "0.0.0.0")]
+        /// Address to listen on
+        #[arg(short, long, default_value = "::")]
         bind: String,
 
-        /// TCP port (default: 3240)
         #[arg(short, long, default_value_t = 3240)]
         port: u16,
 
-        /// Only allow these VID:PID pairs (e.g. 046d:c261)
-        #[arg(long = "allow", value_parser = parse_vid_pid)]
+        /// Only share these devices (e.g. 046d:c261); all if not given
+        #[arg(long = "allow", value_name = "VID:PID", value_parser = parse_vid_pid)]
         allowed: Vec<(u16, u16)>,
 
-        /// Disable interactive confirmation for new connections
+        /// Let computers in that are not paired, without encryption. Needed
+        /// for the usbip tool of Linux
         #[arg(long)]
+        allow_unpaired: bool,
+
+        /// Old name of --allow-unpaired
+        #[arg(long, hide = true)]
         no_confirm: bool,
 
-        /// Enable AES-256-GCM encryption
+        /// Let paired computers leave the USB data unencrypted. Only for
+        /// networks that protect the traffic themselves, such as Tailscale
+        #[arg(long, conflicts_with = "encrypt")]
+        allow_plaintext: bool,
+
+        /// Only paired computers and encrypted connections, whatever the other
+        /// options say
         #[arg(long)]
         encrypt: bool,
 
-        /// Run as a background Windows service
+        /// Used by the Windows service
         #[arg(long)]
         service: bool,
     },
 
-    /// Connect to a remote USB/IP server and import a device
-    #[command(aliases = ["c"])]
+    /// Use a device of another computer; needs the usbip-win2 driver
+    #[command(alias = "c")]
     Connect {
-        /// Server address (host:port)
-        server: String,
+        /// Host name or address, with an optional port
+        #[arg(required_unless_present = "discover")]
+        server: Option<String>,
 
-        /// Bus-ID of the device to import (e.g. "1-2.3")
+        /// The device, such as 1-2.3; optional if the server has only one
         #[arg(short, long)]
         busid: Option<String>,
 
-        /// Automatically reconnect on disconnect
+        /// End when the connection is lost instead of restoring it
         #[arg(long)]
-        auto_reconnect: bool,
+        no_reconnect: bool,
 
-        /// Use mDNS to discover servers instead of a direct address
+        /// Fail if the server is not paired; paired ones are always encrypted
         #[arg(long)]
+        encrypt: bool,
+
+        /// Use the first server found on the network
+        #[arg(long, conflicts_with = "server")]
         discover: bool,
+
+        /// Has no effect, reconnecting is the default
+        #[arg(long, hide = true)]
+        auto_reconnect: bool,
     },
 
-    /// Launch the system-tray GUI
-    #[command(aliases = ["g"])]
+    /// List the devices of another computer
+    List {
+        server: String,
+
+        #[arg(long)]
+        encrypt: bool,
+    },
+
+    /// Show a code with which another computer can use the devices of this one
+    Pair {
+        #[command(flatten)]
+        of: Installation,
+
+        /// Minutes until the code expires
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
+        minutes: u64,
+
+        /// Let the new client use only this device, such as 046d:c261
+        /// (repeatable). Default: all that the server shares
+        #[arg(long, value_name = "VID:PID")]
+        allow: Vec<DeviceId>,
+    },
+
+    /// Pair with a server that shows a code
+    PairWith {
+        server: String,
+
+        /// Such as 7K2M-Q9XD-4HVT
+        code: PairingCode,
+    },
+
+    /// List the computers that are paired with this one
+    Paired {
+        #[command(flatten)]
+        of: Installation,
+    },
+
+    /// Choose which devices a paired client may use
+    Limit {
+        #[command(flatten)]
+        of: Installation,
+
+        /// Name or fingerprint from the list
+        client: String,
+
+        /// Let it use only this device, such as 046d:c261 (repeatable)
+        #[arg(long, value_name = "VID:PID", required_unless_present = "all")]
+        allow: Vec<DeviceId>,
+
+        /// Let it use every device that the server shares
+        #[arg(long, conflicts_with = "allow")]
+        all: bool,
+    },
+    /// Remove a paired computer
+    Unpair {
+        #[command(flatten)]
+        of: Installation,
+
+        /// Name or fingerprint from the list
+        computer: String,
+    },
+
+    /// Search the local network for servers
+    Discover,
+
+    /// List the USB devices of this computer, and whether they can be shared
+    Devices,
+
+    /// Check whether the driver for using remote devices is ready
+    Driver,
+
+    /// Open the window
+    #[command(alias = "g")]
     Gui,
 }
 
-fn parse_vid_pid(s: &str) -> Result<(u16, u16), String> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 2 {
-        return Err("format: VID:PID (e.g., 046d:c261)".to_string());
-    }
-    let vid = u16::from_str_radix(parts[0], 16).map_err(|e| e.to_string())?;
-    let pid = u16::from_str_radix(parts[1], 16).map_err(|e| e.to_string())?;
-    Ok((vid, pid))
+#[derive(clap::Args)]
+struct Installation {
+    /// Use the keys of the AnyPlug service instead of those of your account.
+    /// Needs an administrator prompt
+    #[arg(long)]
+    service: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
+impl Installation {
+    fn keyring(&self) -> anyhow::Result<Keyring> {
+        let path = self.service.then(service::state_dir).transpose()?;
+        Ok(Keyring::open(path.as_deref())?)
+    }
+}
+
+fn parse_vid_pid(s: &str) -> Result<(u16, u16), String> {
+    let (vid, pid) = s.split_once(':').ok_or("expected VID:PID, such as 046d:c261")?;
+    let parse = |id| u16::from_str_radix(id, 16).map_err(|e| format!("{id:?}: {e}"));
+    Ok((parse(vid)?, parse(pid)?))
+}
 
 fn main() {
-    // Initialize tracing
-    tracing_subscriber::registry()
-        .with(fmt::layer().with_target(true))
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .init();
-
     let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Commands::Gui);
+    init_logging(matches!(command, Commands::Serve { service: true, .. }));
 
-    let result = match cli.command.unwrap_or(Commands::Gui) {
-        Commands::Serve { bind, port, allowed, no_confirm, encrypt, service } => {
-            if service {
-                run_as_service()
-            } else {
-                run_server(bind, port, allowed, !no_confirm, encrypt)
-            }
-        },
-        Commands::Connect { server, busid, auto_reconnect, discover } => {
-            run_client(server, busid, auto_reconnect, discover)
-        },
-        Commands::Gui => run_gui(),
-    };
-
-    if let Err(e) = result {
-        // Try to extract structured UsbIpError for rich diagnostics
-        if let Some(usbip_err) = e.downcast_ref::<UsbIpError>() {
-            eprintln!(
-                "Fatal: [corr={}] [cat={}] {}",
-                usbip_err.correlation_id(),
-                usbip_err.category(),
-                usbip_err
-            );
-        } else {
-            eprintln!("Fatal: {e}");
+    if let Err(e) = run(command) {
+        match e.downcast_ref::<UsbIpError>() {
+            Some(e) => {
+                tracing::debug!(correlation_id = %e.correlation_id(), category = %e.category(), "failed");
+                eprintln!("Error: {}", e.kind());
+            },
+            None => eprintln!("Error: {e:#}"),
         }
         std::process::exit(1);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Server
-// ---------------------------------------------------------------------------
-
-fn run_server(
-    bind: String,
-    port: u16,
-    allowed: Vec<(u16, u16)>,
-    require_confirmation: bool,
-    encryption_enabled: bool,
-) -> anyhow::Result<()> {
-    tracing::info!("Starting USB/IP server on {bind}:{port}");
-
-    let config = usbip_server::ServerConfig {
-        bind_address: bind,
-        port,
-        allowed_vid_pid: allowed,
-        require_confirmation,
-        encryption_enabled,
-        tcp_nodelay: true,
-        max_bandwidth: usbip_server::BandwidthLimit::unlimited(),
-        per_client_bandwidth: None,
-    };
-
-    let rt = tokio::runtime::Runtime::new()?;
-    Ok(rt.block_on(async {
-        let server = usbip_server::Server::new(config).await?;
-        server.run().await
-    })?)
-}
-
-// ---------------------------------------------------------------------------
-// Client
-// ---------------------------------------------------------------------------
-
-fn run_client(
-    server: String,
-    busid: Option<String>,
-    auto_reconnect: bool,
-    discover: bool,
-) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Runtime::new()?;
-
-    if discover {
-        tracing::info!("Discovering USB/IP servers via mDNS...");
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(async {
-            let client = usbip_client::Client::new(usbip_client::ClientConfig {
-                server_addr: None,
-                use_mdns: true,
-                auto_reconnect,
-                reconnect: if auto_reconnect {
-                    usbip_client::ReconnectConfig::with_max_retries(10)
-                } else {
-                    usbip_client::ReconnectConfig::no_retry()
-                },
-                tcp_nodelay: true,
-            })?;
-
-            let servers = client.discover_servers()?;
-            if servers.is_empty() {
-                anyhow::bail!("No USB/IP servers discovered on the network");
+fn run(command: Commands) -> anyhow::Result<()> {
+    match command {
+        Commands::Serve {
+            bind,
+            port,
+            allowed,
+            allow_unpaired,
+            no_confirm,
+            allow_plaintext,
+            encrypt,
+            service,
+        } => {
+            if no_confirm {
+                tracing::warn!("--no-confirm is deprecated, use --allow-unpaired");
             }
-
-            println!("Discovered servers:");
-            for (i, addr) in servers.iter().enumerate() {
-                println!("  {}. {addr}", i + 1);
-            }
-
-            // Auto-connect to the first server
-            let addr = servers[0];
-            let devices = client.list_remote_devices(addr).await?;
-            println!("\nDevices on {addr}:");
-            for dev in &devices {
-                println!(
-                    "  {:04x}:{:04x}  {}  {}  speed={}",
-                    dev.vid(),
-                    dev.pid(),
-                    dev.busid_str(),
-                    dev.path_str(),
-                    dev.speed_val(),
-                );
-            }
-
-            // Import the first device if busid not specified
-            let target_busid = busid.unwrap_or_else(|| devices[0].busid_str().to_string());
-            let _imported = client.import_device(addr, &target_busid).await?;
-            println!("Imported device {target_busid} from {addr}");
-
-            // Keep alive
-            loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;
-            }
-        })
-    } else {
-        let addr: std::net::SocketAddr =
-            server.parse().map_err(|_| anyhow::anyhow!("Invalid server address: {server}"))?;
-
-        tracing::info!("Connecting to USB/IP server at {addr}");
-
-        rt.block_on(async {
-            let client = usbip_client::Client::new(usbip_client::ClientConfig {
-                server_addr: Some(addr),
-                use_mdns: false,
-                auto_reconnect,
-                reconnect: if auto_reconnect {
-                    usbip_client::ReconnectConfig::with_max_retries(10)
-                } else {
-                    usbip_client::ReconnectConfig::no_retry()
-                },
-                tcp_nodelay: true,
-            })?;
-
-            let devices = client.list_remote_devices(addr).await?;
-            println!("Devices on {addr}:");
-            for dev in &devices {
-                println!(
-                    "  {:04x}:{:04x}  {}  {}  speed={}",
-                    dev.vid(),
-                    dev.pid(),
-                    dev.busid_str(),
-                    dev.path_str(),
-                    dev.speed_val(),
-                );
-            }
-
-            let target_busid = busid.unwrap_or_else(|| devices[0].busid_str().to_string());
-            let _imported = client.import_device(addr, &target_busid).await?;
-            println!("Imported device {target_busid} from {addr}");
-
-            // Keep alive / auto-reconnect
-            if auto_reconnect {
-                // wait indefinitely — the client handles reconnection internally
-                loop {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;
-                }
-            }
-
-            Ok(())
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GUI (egui system-tray window)
-// ---------------------------------------------------------------------------
-
-#[cfg(not(feature = "nogui"))]
-fn run_gui() -> anyhow::Result<()> {
-    tracing::info!("Launching AnyPlug GUI");
-
-    let rt = tokio::runtime::Runtime::new()?;
-    let _rt = rt.enter();
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 360.0])
-            .with_min_inner_size([320.0, 240.0]),
-        ..Default::default()
-    };
-
-    let app = AnyPlugApp::new();
-
-    eframe::run_native("AnyPlug", options, Box::new(|_cc| Box::new(app)))
-        .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
-}
-
-#[cfg(feature = "nogui")]
-fn run_gui() -> anyhow::Result<()> {
-    anyhow::bail!("GUI support is disabled (compiled with 'nogui' feature)")
-}
-
-// ---------------------------------------------------------------------------
-// egui application
-// ---------------------------------------------------------------------------
-
-struct AnyPlugApp {
-    /// Local USB devices discovered via SetupAPI
-    local_devices: Vec<windows_usb::UsbDeviceInfo>,
-    /// Error message to display
-    error: Option<String>,
-    /// Server port
-    server_port: u16,
-    /// Server lifecycle controller — owns the shutdown channel.
-    server: actions::ServerController,
-    /// mDNS discoverer for the "Discover" button.
-    discoverer: Option<actions::Discoverer>,
-    /// Most recent mDNS results for display.
-    discovered: Vec<actions::DiscoveredServer>,
-}
-
-impl AnyPlugApp {
-    fn new() -> Self {
-        Self {
-            local_devices: Vec::new(),
-            error: None,
-            server_port: 3240,
-            server: actions::ServerController::new(),
-            discoverer: actions::Discoverer::new().ok(),
-            discovered: Vec::new(),
-        }
-    }
-}
-
-impl eframe::App for AnyPlugApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // --- Main panel ---
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("AnyPlug");
-
-            ui.separator();
-
-            // Device list section
-            ui.label("Local USB Devices:");
-            ui.add_space(4.0);
-
-            if self.local_devices.is_empty() {
-                ui.label("(No devices detected — click Refresh)");
+            let config = ServerConfig {
+                bind_address: bind,
+                port,
+                allowed_vid_pid: allowed,
+                require_pairing: !(allow_unpaired || no_confirm),
+                allow_plaintext,
+                encryption_enabled: encrypt,
+                state_dir: service.then(service::state_dir).transpose()?,
+                ..ServerConfig::default()
+            };
+            if service {
+                service::run(config)
             } else {
-                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                    let devices = self.local_devices.clone();
-                    for dev in &devices {
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{:04x}:{:04x}  {}",
-                                dev.vendor_id, dev.product_id, dev.description
-                            ));
-                            if ui.button("Export").clicked() {
-                                self.export_device(dev);
-                            }
-                        });
-                    }
-                });
+                runtime()?.block_on(serve(config))
             }
-
-            ui.add_space(8.0);
-
-            // Action buttons
-            ui.horizontal(|ui| {
-                if ui.button("Refresh").clicked() {
-                    self.refresh_devices();
+        },
+        Commands::Connect { server, busid, no_reconnect, encrypt, .. } => {
+            let options =
+                connect::ConnectOptions { server, busid, reconnect: !no_reconnect, encrypt };
+            runtime()?.block_on(connect::connect(options))
+        },
+        Commands::List { server, encrypt } => runtime()?.block_on(connect::list(&server, encrypt)),
+        Commands::Pair { of, minutes, allow } => {
+            let keyring = of.keyring()?;
+            runtime()?.block_on(async {
+                let signal = usbip_client::console::termination_signal()?;
+                tokio::select! {
+                    paired = pairing_cli::pair(&keyring, Duration::from_secs(minutes * 60), &allow) => {
+                        Ok(paired?)
+                    },
+                    _ = signal => Ok(()),
                 }
-                if self.server.is_running() {
-                    if ui.button("Stop Server").clicked() {
-                        if let Err(e) = self.server.stop() {
-                            self.error = Some(format!("Stop failed: {e}"));
-                        }
-                    }
-                } else if ui.button("Start Server").clicked() {
-                    self.start_server();
-                }
-                if ui.button("Discover").clicked() {
-                    self.run_discover();
-                }
-            });
-
-            ui.separator();
-
-            // Discovered servers list
-            if !self.discovered.is_empty() {
-                ui.label("Discovered USB/IP servers:");
-                for srv in &self.discovered {
-                    ui.label(format!("  {}", srv.addr));
-                }
-                ui.separator();
+            })
+        },
+        Commands::PairWith { server, code } => runtime()?.block_on(connect::pair(&server, &code)),
+        Commands::Paired { of } => {
+            let keyring = of.keyring()?;
+            pairing_cli::list(&keyring, Role::Client)?;
+            Ok(pairing_cli::list(&keyring, Role::Server)?)
+        },
+        Commands::Limit { of, client, allow, all } => {
+            Ok(pairing_cli::limit(&of.keyring()?, &client, (!all).then_some(allow))?)
+        },
+        Commands::Unpair { of, computer } => {
+            let keyring = of.keyring()?;
+            let client = pairing_cli::revoke(&keyring, Role::Client, &computer);
+            let server = pairing_cli::revoke(&keyring, Role::Server, &computer);
+            Ok(client.or(server)?)
+        },
+        Commands::Discover => {
+            let servers = runtime()?.block_on(connect::discover())?;
+            if servers.is_empty() {
+                println!("No server found on the network.");
             }
-
-            // Status bar
-            ui.horizontal(|ui| {
-                if self.server.is_running() {
-                    ui.label(format!("Server running on port {}", self.server.port()));
-                } else {
-                    ui.label("Server stopped");
-                }
-            });
-
-            // Error display
-            if let Some(ref err) = self.error {
-                ui.separator();
-                ui.colored_label(egui::Color32::RED, format!("Error: {err}"));
-            }
-        });
-
-        // Request repaint continuously for live feel
-        ctx.request_repaint();
+            servers.iter().for_each(|server| println!("{server}"));
+            Ok(())
+        },
+        Commands::Devices => list_local(),
+        Commands::Driver => check_driver(),
+        Commands::Gui => {
+            hide_own_console();
+            gui::run()
+        },
     }
 }
 
-impl AnyPlugApp {
-    fn refresh_devices(&mut self) {
-        match windows_usb::enumerate_usb_devices() {
-            Ok(devices) => {
-                tracing::info!("Found {} USB device(s)", devices.len());
-                self.local_devices = devices;
-                self.error = None;
-            },
-            Err(e) => {
-                tracing::error!("Failed to enumerate USB devices: {e}");
-                self.error = Some(format!("Enumeration failed: {e}"));
-            },
-        }
-    }
-
-    fn start_server(&mut self) {
-        if let Err(e) = self.server.start(self.server_port) {
-            self.error = Some(format!("Start failed: {e}"));
-        }
-    }
-
-    fn export_device(&mut self, dev: &windows_usb::UsbDeviceInfo) {
-        // Per-device export shares the same server. We log the
-        // request and let the user know the server is the actual
-        // boundary — exporting a specific device currently requires
-        // VID:PID allowlisting on the server, which is configuration
-        // not implemented in the GUI yet.
-        tracing::info!(
-            "Export requested for {:04x}:{:04x} ({})",
-            dev.vendor_id,
-            dev.product_id,
-            dev.description
-        );
-        self.error = Some(format!(
-            "Per-device export for {:04x}:{:04x} is not yet supported; \
-             start the server and use the USB/IP client to import it.",
-            dev.vendor_id, dev.product_id
-        ));
-    }
-
-    fn run_discover(&mut self) {
-        let Some(discoverer) = self.discoverer.as_ref() else {
-            self.error = Some("mDNS subsystem is not available on this host".to_string());
-            return;
-        };
-        match discoverer.discover(std::time::Duration::from_secs(2)) {
-            Ok(servers) => {
-                self.discovered = servers;
-                self.error = None;
-            },
-            Err(e) => {
-                self.error = Some(format!("mDNS discover failed: {e}"));
-            },
-        }
-    }
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Runtime::new()
 }
 
-// ---------------------------------------------------------------------------
-// Windows Service
-// ---------------------------------------------------------------------------
+/// Share devices until the process is asked to end.
+async fn serve(config: ServerConfig) -> anyhow::Result<()> {
+    let signal = usbip_client::console::termination_signal()?;
+    let server = usbip_server::Server::new(config).await?;
+    let run = server.run();
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => return Ok(result?),
+        _ = signal => {},
+    }
+    // Returns once all devices are given back.
+    server.shutdown();
+    Ok(run.await?)
+}
 
-fn run_as_service() -> anyhow::Result<()> {
-    tracing::info!("Registering AnyPlug as a Windows service...");
-
-    let service_name = "anyplug-service";
-    let service_display_name = "AnyPlug Service";
-    let service_description = "Shares local USB devices over the network via the USB/IP protocol.";
-
-    windows_service::service_dispatcher::start(service_name, ffi_service_main)
-        .map_err(|e| anyhow::anyhow!("Service dispatcher error: {e}"))?;
-
+fn list_local() -> anyhow::Result<()> {
+    let devices = windows_usb::enumerate_usb_devices()?;
+    for device in &devices {
+        println!("{}\n    {}", device.label(), device.share.summary());
+    }
+    if devices.iter().any(|d| !d.share.is_ready()) {
+        println!("\n{} ({})", share_state::WINUSB_ADVICE, share_state::ZADIG_URL);
+    }
     Ok(())
 }
 
-// Generate the FFI entry point. The `define_windows_service!` macro
-// produces a low-level `extern "system" fn` that parses service arguments
-// and forwards them to `my_service_main`.
-define_windows_service!(ffi_service_main, my_service_main);
+fn check_driver() -> anyhow::Result<()> {
+    match usbip_client::DriverStatus::detect().problem() {
+        Some(problem) => anyhow::bail!("{problem}"),
+        None => {
+            println!("The usbip-win2 driver is ready.");
+            Ok(())
+        },
+    }
+}
 
-fn my_service_main(_arguments: Vec<std::ffi::OsString>) {
-    use windows_service::service::{
-        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
-        ServiceType,
-    };
-    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
-
-    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
-
-    let status_handle =
-        service_control_handler::register("anyplug-service", move |control| match control {
-            ServiceControl::Stop | ServiceControl::Shutdown => {
-                let _ = shutdown_tx.send(());
-                ServiceControlHandlerResult::NoError
-            },
-            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            _ => ServiceControlHandlerResult::NotImplemented,
-        })
-        .expect("Failed to register service control handler");
-
-    // Report running
-    status_handle
-        .set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::Running,
-            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: std::time::Duration::from_secs(5),
-            process_id: Some(std::process::id()),
-        })
-        .expect("Failed to set service status");
-
-    tracing::info!("AnyPlug service is running");
-
-    // Start the server
-    let config = usbip_server::ServerConfig {
-        bind_address: "0.0.0.0".to_string(),
-        port: 3240,
-        allowed_vid_pid: Vec::new(),
-        require_confirmation: false,
-        encryption_enabled: false,
-        tcp_nodelay: true,
-        max_bandwidth: usbip_server::BandwidthLimit::unlimited(),
-        per_client_bandwidth: None,
-    };
-
-    let server_handle = std::thread::spawn(|| {
-        let rt = tokio::runtime::Runtime::new().expect("Failed to create runtime");
-        rt.block_on(async {
-            let server = usbip_server::Server::new(config).await.expect("Failed to create server");
-            server.run().await.ok();
-        });
+/// A service has no console, so it logs to
+/// `service.log` next to its keys, which starts over with each run. In
+/// `%ProgramData%` any user could prepare a folder that redirects the file.
+fn init_logging(service: bool) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let file = service.then(|| {
+        let folder = service::state_dir().ok()?;
+        std::fs::create_dir_all(&folder).ok()?;
+        std::fs::File::create(folder.join("service.log")).ok()
     });
+    match file.flatten() {
+        Some(file) => builder.with_ansi(false).with_writer(std::sync::Mutex::new(file)).init(),
+        None => builder.with_writer(std::io::stderr).init(),
+    }
+}
 
-    // Wait for shutdown signal
-    let _ = shutdown_rx.recv();
+/// Close the console window if Windows opened it just for this process, that
+/// is, unless the program was started from a shell.
+fn hide_own_console() {
+    use winapi::um::wincon::{FreeConsole, GetConsoleProcessList};
+    let mut processes = [0u32; 2];
+    // SAFETY: the buffer has the given length, and nothing else refers to the
+    // console.
+    unsafe {
+        if GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
+}
 
-    tracing::info!("Shutting down AnyPlug service");
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    status_handle
-        .set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::Stopped,
-            controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: std::time::Duration::default(),
-            process_id: None,
-        })
-        .expect("Failed to set service status");
+    #[test]
+    fn the_command_line_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn device_ids() {
+        assert_eq!(parse_vid_pid("046d:C261"), Ok((0x046d, 0xc261)));
+        assert!(parse_vid_pid("046d").is_err());
+        assert!(parse_vid_pid("046d:xyz").is_err());
+    }
 }

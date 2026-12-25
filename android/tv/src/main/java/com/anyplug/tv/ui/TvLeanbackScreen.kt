@@ -2,13 +2,9 @@ package com.anyplug.tv.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -30,9 +26,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.anyplug.client.ClientSupport
 import com.anyplug.model.DiscoveredServer
 import com.anyplug.model.LocalUsbDevice
-import com.anyplug.model.RemoteDevice
+import com.anyplug.pairing.PairingActions
+import com.anyplug.pairing.PairingState
 
 /**
  * TV-optimised main screen for AnyPlug TV.
@@ -54,6 +52,12 @@ fun TvLeanbackScreen(
     isServiceRunning: Boolean,
     serviceModeText: String,
     sharedDeviceName: String = "",
+    clientSupport: ClientSupport = ClientSupport.SHARE_ONLY,
+    pairing: PairingState = PairingState(),
+    pairingActions: PairingActions = PairingActions.NONE,
+    onListDevices: (address: String) -> Unit = {},
+    serverToPickFrom: DiscoveredServer? = null,
+    onPickerDismissed: () -> Unit = {},
 ) {
     var showStorageWarning by remember { mutableStateOf<LocalUsbDevice?>(null) }
     val scrollState = rememberScrollState()
@@ -134,71 +138,41 @@ fun TvLeanbackScreen(
 
         Spacer(modifier = Modifier.height(48.dp))
 
+        // ── Who may use the shared device ──────────────────────
+        TvPairedComputers(pairing, pairingActions)
+
+        Spacer(modifier = Modifier.height(48.dp))
+
         // ── Client section ─────────────────────────────────────
-        TvSectionHeader("Client — Connect to Remote Server")
+        // Says what this device can do before offering any way to connect.
+        TvSectionHeader(clientSupport.title)
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        if (discoveredServers.isEmpty()) {
-            TvEmptyState(
-                message = "No USB/IP servers found. Ensure mDNS is enabled " +
-                    "on the network.",
-            )
-        } else {
-            TvFocusGroup {
-                discoveredServers.forEach { server ->
-                    TvCard {
-                        Column(modifier = Modifier.padding(20.dp)) {
-                            Text(
-                                text = server.host,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(bottom = 8.dp),
-                            )
+        TvEmptyState(message = clientSupport.message)
 
-                            server.devices.forEach { device ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = "${device.name} (${device.busId})",
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(end = 16.dp),
-                                    )
-                                    TvButton(
-                                        label = "Connect",
-                                        onClick = {
-                                            onConnectToServer(server.host, device.busId)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if (clientSupport.canConnect) {
+            Spacer(modifier = Modifier.height(40.dp))
+
+            TvClientSection(discoveredServers, onConnectToServer, onListDevices)
+
+            Spacer(modifier = Modifier.height(40.dp))
+
+            TvPairedServers(pairing, pairingActions)
         }
 
-        Spacer(modifier = Modifier.height(40.dp))
-
-        // ── Manual connection ──────────────────────────────────
-        TvSectionHeader("Manual Connection")
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        TvConnectionInput(
-            onConnect = { host, busId ->
-                onConnectToServer(host, busId)
-            },
-        )
-
         Spacer(modifier = Modifier.height(64.dp))
+    }
+
+    serverToPickFrom?.let { server ->
+        TvDevicePicker(
+            server = server,
+            onPicked = { device ->
+                onPickerDismissed()
+                onConnectToServer(server.address, device.busId)
+            },
+            onDismiss = onPickerDismissed,
+        )
     }
 
     // ── Mass-storage warning dialog ────────────────────────────

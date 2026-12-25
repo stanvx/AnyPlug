@@ -1,0 +1,37 @@
+# The sharing engine of the iOS app as a static library with a C interface.
+#
+# Its own workspace, like the Android JNI crate, so that `cargo build` in the
+# repository root does not build it.
+[workspace]
+
+[package]
+name = "anyplug-ios"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "anyplug_ios"
+# `lib` is for the tests.
+crate-type = ["staticlib", "lib"]
+
+[dependencies]
+usbip-core = { path = "../../shared/usbip-core" }
+# Without libusb, the REST API and mDNS; iOS advertises through Bonjour.
+usbip-server = { path = "../../server/usbip-server", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Keep `panic = "unwind"`: ffi.rs turns panics into errors.

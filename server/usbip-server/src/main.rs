@@ -1,30 +1,45 @@
 //! USB/IP Server — CLI entry point.
 
+use std::io::IsTerminal;
+use std::time::Duration;
+
 use clap::{Parser, Subcommand};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+use usbip_core::address::listen;
+use usbip_core::device_id::DeviceId;
 use usbip_core::error::UsbIpResult;
+use usbip_core::keyring::{Keyring, Role};
+use usbip_core::{state, tailscale};
+use usbip_server::api_access::{self, ApiOptions};
 use usbip_server::usb_backend::{make_test_entry, FakeBackend};
-use usbip_server::{metrics, BandwidthLimit, Server, ServerConfig};
+use usbip_server::virtual_gamepad::{run_script, Gamepad, GamepadBackend};
+use usbip_server::{metrics, pairing_cli, BandwidthLimit, Server, ServerConfig};
 
 #[derive(Parser, Debug, Clone, PartialEq)]
-#[command(name = "usbip-server")]
+#[command(name = "usbip-server", version)]
 #[command(about = "USB/IP Server — Export USB devices over the network")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
-    /// Bind address (default: 0.0.0.0)
-    #[arg(short, long, default_value = "0.0.0.0")]
+    /// IP address or host name to listen on. The default `::` is every address,
+    /// IPv4 and IPv6; `0.0.0.0` is every IPv4 address
+    #[arg(short, long, default_value = "::")]
     pub bind: String,
 
     /// Bind to the IP address of the named network interface (e.g. `en0`).
     /// If set, the interface is resolved to a single IPv4 address at
-    /// startup and used for both the USB/IP wire port (3240) and the
-    /// REST API port (3241). Falls back to `--bind` if the interface
-    /// cannot be resolved (e.g. interface is down).
+    /// startup. Falls back to `--bind` if the interface cannot be resolved
+    /// (e.g. interface is down).
     #[arg(long, value_name = "IFACE")]
     pub bind_iface: Option<String>,
+
+    /// Listen only on this machine's Tailscale address, so that nobody outside
+    /// the tailnet can connect. Fails if Tailscale is not connected. Clients
+    /// still have to be paired
+    #[arg(long, conflicts_with_all = ["bind", "bind_iface"])]
+    pub tailscale: bool,
 
     /// TCP port (default: 3240)
     #[arg(short, long, default_value_t = 3240)]
@@ -39,13 +54,42 @@ pub struct Cli {
     #[arg(long, value_parser = parse_vid_pid)]
     pub allow: Vec<(u16, u16)>,
 
-    /// Disable connection confirmation prompt
+    /// Let anybody who can reach the port use the devices, without pairing and
+    /// without encryption. Needed for clients that cannot pair, such as the
+    /// kernel's own usbip tool
     #[arg(long)]
+    pub allow_unpaired: bool,
+
+    /// Old name of --allow-unpaired
+    #[arg(long, hide = true)]
     pub no_confirm: bool,
 
-    /// Enable AES-256-GCM encryption
+    /// Let paired clients leave the USB data unencrypted if they ask for it
+    /// (`usbip-client --plaintext`), which saves a little latency. Only for
+    /// networks that protect the traffic themselves, such as Tailscale
+    #[arg(long, conflicts_with = "encrypt")]
+    pub allow_plaintext: bool,
+
+    /// Refuse every client that is not paired and encrypted, whatever the other
+    /// options say
     #[arg(long)]
     pub encrypt: bool,
+
+    /// Address for the REST API. Whoever has its token can control this
+    /// server, and the connection is not encrypted, so put a TLS proxy in front
+    /// before opening it to a network
+    #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1")]
+    pub api_bind: String,
+
+    /// Host name under which browsers may use the REST API, besides localhost,
+    /// the name of this computer, and IP addresses (repeatable)
+    #[arg(long, value_name = "NAME")]
+    pub api_allow_host: Vec<String>,
+
+    /// Web site that may use the REST API, such as the web console at
+    /// http://localhost:3000 (repeatable)
+    #[arg(long, value_name = "ORIGIN")]
+    pub api_allow_origin: Vec<String>,
 
     /// Prometheus metrics port (if set, serves /metrics on this port)
     #[arg(long)]
@@ -56,6 +100,11 @@ pub struct Cli {
     /// USB devices. Example: `--fake-devices 1-1:046d:c261 --fake-devices 1-2:8087:0024`.
     #[arg(long = "fake-devices", value_parser = parse_fake_device, value_name = "BUSID:VID:PID")]
     pub fake_devices: Vec<(String, u16, u16)>,
+
+    /// Export only a virtual gamepad, whose input is read from this file or
+    /// named pipe. For tests; `virtual_gamepad/script.rs` has the format
+    #[arg(long, value_name = "SCRIPT", conflicts_with = "fake_devices")]
+    pub virtual_gamepad: Option<std::path::PathBuf>,
 }
 
 impl Default for Cli {
@@ -68,6 +117,43 @@ impl Default for Cli {
 pub enum Commands {
     /// List exportable USB devices
     List,
+    /// Show a code with which another computer can pair with this server
+    Pair {
+        /// Time until the code expires
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
+        minutes: u64,
+
+        /// Let the new client use only this device, such as 046d:c261
+        /// (repeatable). Default: all that the server shares
+        #[arg(long, value_name = "VID:PID")]
+        allow: Vec<DeviceId>,
+    },
+    /// List the paired clients
+    Clients,
+    /// Choose which devices a paired client may use
+    Limit {
+        /// Name or fingerprint from the list
+        client: String,
+
+        /// Let it use only this device, such as 046d:c261 (repeatable)
+        #[arg(long, value_name = "VID:PID", required_unless_present = "all")]
+        allow: Vec<DeviceId>,
+
+        /// Let it use every device that the server shares
+        #[arg(long, conflicts_with = "allow")]
+        all: bool,
+    },
+    /// Remove a paired client and end its sessions
+    Revoke {
+        /// Name or fingerprint from the list
+        client: String,
+    },
+    /// Print the token for the REST API and the web console
+    Token {
+        /// Replace the token, so that the old one stops working
+        #[arg(long)]
+        renew: bool,
+    },
 }
 
 fn parse_vid_pid(s: &str) -> Result<(u16, u16), String> {
@@ -188,33 +274,133 @@ mod interface_lookup {
     }
 }
 
+/// Resolves on SIGINT or SIGTERM. The handlers are installed immediately.
+#[cfg(unix)]
+fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
+/// A service runs as root, and pairing with the keys of another user has no
+/// effect on it.
+fn stop_without_sudo() {
+    let own_server_runs =
+        || Ok::<_, usbip_core::UsbIpError>(state::StateDir::open(None)?.server_is_running());
+    if state::root_has_other_keys() && !own_server_runs().unwrap_or(false) {
+        eprintln!("Error: the server of this computer runs as root, so this needs root too:");
+        let arguments: Vec<_> = std::env::args().skip(1).collect();
+        eprintln!("  sudo usbip-server {}", arguments.join(" "));
+        std::process::exit(1);
+    }
+}
+
+/// The commands that change who may connect.
+async fn manage(command: &Commands) -> UsbIpResult<()> {
+    stop_without_sudo();
+    let keyring = Keyring::open(None)?;
+    match command {
+        Commands::Pair { minutes, allow } => {
+            let signal = termination_signal()?;
+            tokio::select! {
+                paired = pairing_cli::pair(&keyring, Duration::from_secs(minutes * 60), allow) => paired,
+                _ = signal => Ok(()),
+            }
+        },
+        Commands::Clients => pairing_cli::list(&keyring, Role::Client),
+        Commands::Limit { client, allow, all } => {
+            pairing_cli::limit(&keyring, client, (!all).then(|| allow.clone()))
+        },
+        Commands::Revoke { client } => pairing_cli::revoke(&keyring, Role::Client, client),
+        Commands::Token { renew } => {
+            println!("{}", api_access::token(keyring.state(), *renew)?);
+            Ok(())
+        },
+        Commands::List => Ok(()),
+    }
+}
+
+/// Name of a device according to Linux. Other systems tell it only for an open
+/// device.
+fn product_name(sysfs_path: &str) -> String {
+    let read = |file| std::fs::read_to_string(format!("{sysfs_path}/{file}")).unwrap_or_default();
+    format!("{} {}", read("manufacturer").trim(), read("product").trim()).trim().to_string()
+}
+
 #[tokio::main]
-async fn main() -> UsbIpResult<()> {
+async fn main() {
+    if let Err(e) = run().await {
+        tracing::debug!(correlation_id = %e.correlation_id(), category = %e.category(), "failed");
+        eprintln!("Error: {}", e.kind());
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> UsbIpResult<()> {
     tracing_subscriber::registry()
-        .with(fmt::layer())
+        .with(fmt::layer().with_ansi(std::io::stdout().is_terminal()))
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
     let cli = Cli::parse();
+    match &cli.command {
+        None | Some(Commands::List) => {},
+        Some(command) => return manage(command).await,
+    }
+    if cli.no_confirm {
+        tracing::warn!("--no-confirm is deprecated, use --allow-unpaired");
+    }
 
-    // Resolve --bind-iface (if set) to a single IP. The same address
-    // drives both the USB/IP wire port and the REST API port, so the
-    // operator only names the interface once.
-    let bind_address =
-        resolve_bind_address(&cli.bind, cli.bind_iface.as_deref(), &lookup_interface_ip)?;
+    // Resolve --bind-iface (if set) to a single IP.
+    let bind_address = if cli.tailscale {
+        // No fallback: listening elsewhere would expose the devices.
+        tailscale::own_address().await?.to_string()
+    } else {
+        resolve_bind_address(&cli.bind, cli.bind_iface.as_deref(), &lookup_interface_ip)?
+    };
 
     let config = ServerConfig {
         bind_address,
         port: cli.port,
         allowed_vid_pid: cli.allow,
-        require_confirmation: !cli.no_confirm,
+        require_pairing: !(cli.allow_unpaired || cli.no_confirm),
+        allow_plaintext: cli.allow_plaintext,
         encryption_enabled: cli.encrypt,
+        name: None,
+        state_dir: None,
         tcp_nodelay: true,
         max_bandwidth: BandwidthLimit::unlimited(),
         per_client_bandwidth: None,
     };
 
-    let server = if cli.fake_devices.is_empty() {
+    let server = if let Some(script) = cli.virtual_gamepad {
+        let (backend, bus) = GamepadBackend::new();
+        let gamepad = Gamepad::new(0);
+        bus.plug(gamepad.clone());
+        std::thread::spawn(move || {
+            let played = std::fs::File::open(&script)
+                .map_err(|e| e.to_string())
+                .and_then(|file| run_script(&gamepad, std::io::BufReader::new(file)));
+            if let Err(e) = played {
+                tracing::error!("{}: {e}", script.display());
+            }
+        });
+        Server::with_backend(config.clone(), Box::new(backend)).await?
+    } else if cli.fake_devices.is_empty() {
         Server::new(config.clone()).await?
     } else {
         let entries: Vec<_> = cli
@@ -233,10 +419,9 @@ async fn main() -> UsbIpResult<()> {
 
     // Start the Prometheus metrics server if a port was specified
     if let Some(metrics_port) = cli.metrics_port {
-        let metrics_addr = format!("{}:{}", config.bind_address, metrics_port);
         let metrics_router = metrics::build_metrics_router();
-        let metrics_listener = tokio::net::TcpListener::bind(&metrics_addr).await?;
-        tracing::info!("Prometheus metrics listening on {}", metrics_addr);
+        let metrics_listener = listen(&config.bind_address, metrics_port).await?;
+        tracing::info!("Prometheus metrics listening on {}", metrics_listener.local_addr()?);
         tokio::spawn(async move {
             axum::serve(metrics_listener, metrics_router).await.unwrap_or_else(|e| {
                 tracing::error!("Metrics server error: {}", e);
@@ -245,25 +430,47 @@ async fn main() -> UsbIpResult<()> {
     }
 
     match cli.command {
-        Some(Commands::List) => {
+        Some(_) => {
             let devices = server.exportable_devices().await;
-            println!("Exportable USB devices:");
+            if devices.is_empty() {
+                println!("No USB devices found.");
+            } else {
+                println!("  {:<10}  {:<9}  NAME", "BUS ID", "VID:PID");
+            }
             for dev in devices {
                 println!(
-                    "  {:04x}:{:04x}  {}  {}  speed={}",
+                    "  {:<10}  {:04x}:{:04x}  {}",
+                    dev.busid_str(),
                     dev.vid(),
                     dev.pid(),
-                    dev.busid_str(),
-                    dev.path_str(),
-                    dev.speed_val(),
+                    product_name(dev.path_str())
                 );
             }
         },
         None => {
-            if let Some(api_port) = cli.api_port {
-                server.run_with_api(api_port).await?;
-            } else {
-                server.run().await?;
+            let signal = termination_signal()?;
+            let serve = async {
+                match cli.api_port {
+                    Some(port) => {
+                        let options = ApiOptions {
+                            bind_address: cli.api_bind,
+                            port,
+                            allowed_hosts: cli.api_allow_host,
+                            allowed_origins: cli.api_allow_origin,
+                        };
+                        server.run_with_api(options).await
+                    },
+                    None => server.run().await,
+                }
+            };
+            tokio::pin!(serve);
+            tokio::select! {
+                result = &mut serve => result?,
+                _ = signal => {
+                    tracing::info!("shutting down");
+                    server.shutdown();
+                    serve.await?;
+                },
             }
         },
     }
@@ -281,7 +488,7 @@ mod tests {
         let cli = Cli::parse_from(["usbip-server"]);
         assert_eq!(cli.api_port, None, "no --api-port should mean None");
         assert_eq!(cli.port, 3240);
-        assert_eq!(cli.bind, "0.0.0.0");
+        assert_eq!(cli.bind, "::");
     }
 
     #[test]
@@ -303,6 +510,22 @@ mod tests {
         // `--bind-iface en0` → bind_iface is Some("en0"); bind stays at default.
         let cli = Cli::parse_from(["usbip-server", "--bind-iface", "en0"]);
         assert_eq!(cli.bind_iface.as_deref(), Some("en0"));
+    }
+
+    #[test]
+    fn unpaired_clients_need_a_flag() {
+        let cli = Cli::parse_from(["usbip-server"]);
+        assert!(!cli.allow_unpaired && !cli.no_confirm && !cli.allow_plaintext);
+        assert_eq!(cli.api_bind, "127.0.0.1");
+        assert!(Cli::parse_from(["usbip-server", "--no-confirm"]).no_confirm);
+        assert!(Cli::try_parse_from(["usbip-server", "--encrypt", "--allow-plaintext"]).is_err());
+    }
+
+    #[test]
+    fn cli_tailscale_excludes_other_addresses() {
+        assert!(Cli::parse_from(["usbip-server", "--tailscale"]).tailscale);
+        let both = ["usbip-server", "--tailscale", "--bind", "0.0.0.0"];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     type LookupFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;

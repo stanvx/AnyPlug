@@ -1,322 +1,252 @@
-# ─── Release: Tag-based multi-platform build & publish ─────────────
-# Triggers on tags matching v* (e.g. v0.1.0, v1.2.3-beta).
-# Produces:
-#   • Linux x86_64       – native binary
-#   • Windows EXE        – built on windows-latest with MSVC toolchain
-#   • Android Phone APK  – release build (required)
-#   • Android TV APK     – release build (non-blocking; included when build succeeds)
-# Auto-generates changelog from conventional commits since previous tag.
-# All artifacts uploaded to a single GitHub Release.
-# ────────────────────────────────────────────────────────────────────
+# Release: builds every platform for a v* tag and publishes one GitHub Release.
+#
+#   Linux x86_64, arm64, armv7   static usbip-server and usbip-client
+#   macOS universal              usbip-server
+#   Windows x86_64               anyplug.exe, its installer, usbip-server.exe
+#   Android                      phone and TV APK
+#
+# ci/package-release.sh lists the files of a complete release. If one is
+# missing, or any build fails, nothing is published.
+#
+# A manual run (workflow_dispatch) builds and checks everything but does not
+# publish, which is the way to rehearse a release.
 
 name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
-permissions:
-  contents: write
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  # ── Linux x86_64 ──────────────────────────────────────────────
-  linux-x86_64:
-    name: Linux (x86_64)
-    runs-on: ubuntu-latest
+  linux:
+    name: Linux ${{ matrix.suffix }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            suffix: x86_64-linux
+          - target: aarch64-unknown-linux-musl
+            suffix: aarch64-linux
+          - target: armv7-unknown-linux-musleabihf
+            suffix: armv7-linux-gnueabihf
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install system dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libusb-1.0-0-dev
-
-      - name: Build release binaries
-        run: cargo build --release -p usbip-server -p usbip-client
-
-      - name: Collect binaries
+      - run: ci/setup-rust.sh
+      - run: ci/setup-zigbuild.sh
+      - run: ci/build-static.sh "${{ matrix.target }}"
+      - name: Package
         run: |
-          mkdir -p artifacts
-          cp target/release/usbip-server artifacts/
-          cp target/release/usbip-client artifacts/
-          ls -lh artifacts/
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+          ci/package-release.sh tar dist "${{ matrix.suffix }}" \
+            "target/${{ matrix.target }}/release/usbip-server" \
+            "target/${{ matrix.target }}/release/usbip-client"
+      - uses: actions/upload-artifact@v4
         with:
-          name: anyplug-linux-x86_64
-          path: artifacts/*
+          name: release-${{ matrix.suffix }}
+          path: dist/*
           if-no-files-found: error
 
-  # ── Windows x86_64 ────────────────────────────────────────────
-  windows:
-    name: Windows (x86_64 EXE)
-    runs-on: windows-latest
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    timeout-minutes: 45
     env:
-      RUSTFLAGS: -A dead_code -A unused_variables -A unexpected_cfgs
-    defaults:
-      run:
-        shell: powershell
+      # Build the bundled libusb: a server linked to Homebrew's libusb would
+      # not start on a Mac without Homebrew.
+      PKG_CONFIG_LIBDIR: /nonexistent
+      PKG_CONFIG_PATH: ''
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust (MSVC toolchain)
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: ci/setup-rust.sh
+      - name: Build both architectures
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup target add "${target}"
+            cargo build --release --locked --target "${target}" -p usbip-server --bin usbip-server
+          done
+          mkdir -p universal
+          lipo -create -output universal/usbip-server \
+            target/aarch64-apple-darwin/release/usbip-server \
+            target/x86_64-apple-darwin/release/usbip-server
+          codesign --force --sign - universal/usbip-server
+      - name: Check the universal binary
+        run: |
+          lipo universal/usbip-server -verify_arch arm64 x86_64
+          libs="$(otool -L universal/usbip-server)"
+          echo "${libs}"
+          if grep -E '/(opt|usr/local|nix)/' <<< "${libs}"; then
+            echo "::error::usbip-server links to a library that Macs do not have"
+            exit 1
+          fi
+          universal/usbip-server --help
+      - run: ci/package-release.sh tar dist universal-macos universal/usbip-server
+      - uses: actions/upload-artifact@v4
         with:
-          toolchain: stable
-          target: x86_64-pc-windows-msvc
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
 
-      - name: Build Windows binary (release)
-        run: cargo build --release -p anyplug
-
-      - name: Locate built EXE
-        id: exe
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci/setup-rust.sh
+      - name: Build
+        run: |
+          cargo build --release --locked -p anyplug
+          cargo build --release --locked -p usbip-server --bin usbip-server
+          target/release/usbip-server.exe --help
+      - name: Package
         shell: pwsh
         run: |
-          $exe = Get-ChildItem -Recurse -Filter "anyplug.exe" -Path target/release/ | Select-Object -First 1
-          if ($exe) {
-            echo "EXE_PATH=$($exe.FullName)" >> $env:GITHUB_OUTPUT
-            echo "EXE_NAME=$($exe.Name)" >> $env:GITHUB_OUTPUT
-          } else {
-            echo "EXE_PATH=" >> $env:GITHUB_OUTPUT
-            echo "EXE_NAME=anyplug-x86_64-windows.exe" >> $env:GITHUB_OUTPUT
-            exit 1
-          }
-
-      - name: Upload EXE artifact
-        uses: actions/upload-artifact@v4
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive -Path target/release/anyplug.exe, LICENSE -DestinationPath dist/anyplug-x86_64-windows.zip
+          Compress-Archive -Path target/release/usbip-server.exe, LICENSE -DestinationPath dist/usbip-server-x86_64-windows.zip
+      - name: Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nsis --yes --no-progress
+          & 'C:\Program Files (x86)\NSIS\makensis.exe' /DEXE_DIR=..\..\target\release /DOUT_FILE=..\..\dist\anyplug-x86_64-windows-setup.exe installer\windows\anyplug.nsi
+          if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
+      - uses: actions/upload-artifact@v4
         with:
-          name: anyplug-windows-x86_64
-          path: ${{ steps.exe.outputs.EXE_PATH }}
+          name: release-windows
+          path: dist/*
           if-no-files-found: error
 
-  # ── Android Phone APK (required) ──────────────────────────────
-  android-phone:
-    name: Android Phone APK
-    runs-on: ubuntu-latest
+  android:
+    name: Android ${{ matrix.module }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        module: [app, tv]
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_COMPILE_SDK: 34
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_COMPILE_SDK: '34'
       ANDROID_BUILD_TOOLS: 34.0.0
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
-          java-version: "17"
-          distribution: "temurin"
+          java-version: '17'
+          distribution: temurin
 
       - name: Install Android SDK components
         run: |
-          export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
-          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(ls -d "$ANDROID_SDK_ROOT/cmdline-tools/"*/bin/sdkmanager 2>/dev/null | head -1)
-          fi
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager not found"
-            exit 1
-          fi
-          echo "Using sdkmanager: $SDKMANAGER"
-          yes | $SDKMANAGER --sdk_root="$ANDROID_SDK_ROOT" --install \
+          set +o pipefail # "yes" always ends with SIGPIPE
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install \
             "platforms;android-${ANDROID_COMPILE_SDK}" \
-            "build-tools;${ANDROID_BUILD_TOOLS}" \
-            "ndk;27.0.12077973"
-          if [ ! -d "$ANDROID_SDK_ROOT/platforms/android-${ANDROID_COMPILE_SDK}" ]; then
-            echo "::error::platforms android-${ANDROID_COMPILE_SDK} not found"
-            ls -la "$ANDROID_SDK_ROOT/platforms/" 2>&1 || true
-            exit 1
-          fi
-          echo "platforms android-${ANDROID_COMPILE_SDK} installed OK"
-          NDK_PATH=$(ls -d "$ANDROID_SDK_ROOT/ndk/"* 2>/dev/null | head -1)
-          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
-            echo "::error::NDK not found after install"
-            ls -la "$ANDROID_SDK_ROOT/ndk/" 2>&1 || true
-            exit 1
-          fi
-          echo "NDK installed at $NDK_PATH"
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
-          echo "ndk.dir=$NDK_PATH" >> android/local.properties
+            "build-tools;${ANDROID_BUILD_TOOLS}"
+          for dir in "platforms/android-${ANDROID_COMPILE_SDK}" "build-tools/${ANDROID_BUILD_TOOLS}"; do
+            [[ -d "${ANDROID_HOME}/${dir}" ]] || { echo "::error::${dir} is not installed"; exit 1; }
+          done
+          echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
 
-      - name: Decode keystore for release signing
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "No keystore secret available — release APK will use debug signing"
-          else
-            echo "$KEYSTORE_BASE64" | base64 -d > android/anyplug.keystore
-            echo "Keystore decoded successfully"
-          fi
+      - name: Decode the signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          [[ -n "${KEYSTORE_BASE64}" ]] || { echo "::error::ANDROID_KEYSTORE_BASE64 is not set"; exit 1; }
+          base64 -d <<< "${KEYSTORE_BASE64}" > android/anyplug.keystore
 
-      - name: Build phone release APK
+      - name: Build the release APK
         env:
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-          ANDROID_HOME: /usr/local/lib/android/sdk
           ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/android/anyplug.keystore
           ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
           ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
           ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
         run: |
           chmod +x android/gradlew
-          cd android && ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          cd android
+          ./gradlew ":${{ matrix.module }}:assembleRelease" --no-daemon --stacktrace
 
-      - name: Upload phone APK
-        uses: actions/upload-artifact@v4
+      - name: Check the signature and package
+        run: |
+          apks=(android/${{ matrix.module }}/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} -eq 1 && -f "${apks[0]}" ]] || { echo "::error::expected one APK, got: ${apks[*]}"; exit 1; }
+          "${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" verify --print-certs "${apks[0]}"
+          mkdir -p dist
+          cp "${apks[0]}" "dist/anyplug-${{ matrix.module }}-release.apk"
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: anyplug-android-phone
-          path: android/app/build/outputs/apk/release/*.apk
+          name: release-android-${{ matrix.module }}
+          path: dist/*
           if-no-files-found: error
 
-  # ── Android TV APK ────────────────────────────────────────────
-  android-tv:
-    name: Android TV APK
-    runs-on: ubuntu-latest
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_COMPILE_SDK: 34
-      ANDROID_BUILD_TOOLS: 34.0.0
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: "17"
-          distribution: "temurin"
-
-      - name: Install Android SDK components
-        run: |
-          export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
-          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(ls -d "$ANDROID_SDK_ROOT/cmdline-tools/"*/bin/sdkmanager 2>/dev/null | head -1)
-          fi
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager not found"
-            exit 1
-          fi
-          echo "Using sdkmanager: $SDKMANAGER"
-          yes | $SDKMANAGER --sdk_root="$ANDROID_SDK_ROOT" --install \
-            "platforms;android-${ANDROID_COMPILE_SDK}" \
-            "build-tools;${ANDROID_BUILD_TOOLS}" \
-            "ndk;27.0.12077973"
-          echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
-          echo "ndk.dir=$ANDROID_SDK_ROOT/ndk/27.0.12077973" >> android/local.properties
-          ls -d "$ANDROID_SDK_ROOT/platforms/android-${ANDROID_COMPILE_SDK}" || echo "::warning::platforms not found"
-          ls -d "$ANDROID_SDK_ROOT/ndk/27.0.12077973" || echo "::warning::NDK not found"
-
-      - name: Decode keystore for release signing
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "No keystore secret available — TV APK will use debug signing"
-          else
-            echo "$KEYSTORE_BASE64" | base64 -d > android/anyplug.keystore
-            echo "Keystore decoded successfully"
-          fi
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-
-      - name: Build TV release APK
-        env:
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-          ANDROID_HOME: /usr/local/lib/android/sdk
-          ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/android/anyplug.keystore
-          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
-          ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
-          ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
-        run: |
-          chmod +x android/gradlew
-          cd android && ./gradlew :tv:assembleRelease --no-daemon --stacktrace
-
-      - name: Upload TV APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: anyplug-android-tv
-          path: android/tv/build/outputs/apk/release/*.apk
-          if-no-files-found: warn
-
-  # ── Publish: create GitHub Release with all artifacts ──────────
   publish:
-    name: Publish Release
-    needs:
-      - linux-x86_64
-      - windows
-      - android-phone
-      - android-tv
-    runs-on: ubuntu-latest
+    name: Check and publish
+    needs: [linux, macos, windows, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # need full history for changelog
+          fetch-depth: 0 # the changelog needs history and tags
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: artifacts/
-          merge-multiple: false
+          path: dist
+          pattern: release-*
+          merge-multiple: true
 
-      - name: Generate changelog from conventional commits
-        id: changelog
-        run: |
-          PREV_TAG=$(git tag --sort=-creatordate | grep -v "${{ github.ref_name }}" | head -1 || echo "")
-          if [ -n "$PREV_TAG" ]; then
-            bash ci/gen-changelog.sh "${{ github.ref_name }}" "$PREV_TAG" > _changelog.md
-            echo "prev_tag=$PREV_TAG" >> $GITHUB_OUTPUT
-          else
-            bash ci/gen-changelog.sh "${{ github.ref_name }}" > _changelog.md
-            echo "prev_tag=" >> $GITHUB_OUTPUT
-          fi
-          echo "=== Changelog generated ==="
-          cat _changelog.md
+      - name: Check that the release is complete, write SHA256SUMS
+        run: ci/package-release.sh check dist
 
-      - name: Build release body
-        id: body
+      - name: Write the release notes
         run: |
+          previous="$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_SHA}^" 2>/dev/null || true)"
           {
-            echo "## AnyPlug Release ${{ github.ref_name }}"
+            echo "| Platform | File |"
+            echo "|---|---|"
+            echo "| Linux x86_64 | \`usbip-server-x86_64-linux.tar.gz\`, \`usbip-client-x86_64-linux.tar.gz\` |"
+            echo "| Linux arm64 | \`usbip-server-aarch64-linux.tar.gz\`, \`usbip-client-aarch64-linux.tar.gz\` |"
+            echo "| Linux armv7 | \`usbip-server-armv7-linux-gnueabihf.tar.gz\`, \`usbip-client-armv7-linux-gnueabihf.tar.gz\` |"
+            echo "| macOS, Apple silicon and Intel | \`usbip-server-universal-macos.tar.gz\` |"
+            echo "| Windows x86_64 | \`anyplug-x86_64-windows-setup.exe\`, \`anyplug-x86_64-windows.zip\`, \`usbip-server-x86_64-windows.zip\` |"
+            echo "| Android phone | \`anyplug-app-release.apk\` |"
+            echo "| Android TV | \`anyplug-tv-release.apk\` |"
             echo ""
-            echo "### Artifacts"
+            echo "The Linux binaries are static and run on any distribution."
+            echo "Linux and macOS can install them with [packaging/install.sh](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/packaging/install.sh)."
+            echo "Verify downloads with \`sha256sum --check --ignore-missing SHA256SUMS\`."
             echo ""
-            echo "| Platform | Architecture | Binary |"
-            echo "|----------|-------------|--------|"
-            if [ -d "artifacts/anyplug-linux-x86_64" ]; then
-              echo "| Linux | x86_64 | usbip-server, usbip-client |"
-            fi
-            if [ -d "artifacts/anyplug-windows-x86_64" ]; then
-              echo "| Windows | x86_64 | anyplug.exe |"
-            fi
-            if [ -d "artifacts/anyplug-android-phone" ]; then
-              echo "| Android Phone | Universal | app-release.apk |"
-            fi
-            if [ -d "artifacts/anyplug-android-tv" ]; then
-              echo "| Android TV | Universal | tv-release.apk |"
-            fi
-            echo ""
-            echo "---"
-            echo ""
-            cat _changelog.md
-          } > _release_body.md
-          echo "=== Release body ==="
-          cat _release_body.md
+            ci/gen-changelog.sh "${GITHUB_SHA}" "${previous}"
+          } > notes.md
+          cat notes.md >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: List artifact files for upload
+      - name: Publish
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          find artifacts/ -type f | sort
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Release ${{ github.ref_name }}
-          body_path: _release_body.md
-          draft: false
-          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') || contains(github.ref_name, 'rc') }}
-          files: |
-            artifacts/**/*
+          options=()
+          case "${TAG}" in *alpha* | *beta* | *rc*) options+=(--prerelease) ;; esac
+          gh release create "${TAG}" dist/* --verify-tag \
+            --title "AnyPlug ${TAG}" --notes-file notes.md "${options[@]}"

@@ -9,12 +9,49 @@
     {
       "url": "http://{host}:{port}",
       "variables": {
-        "host": { "default": "localhost" },
-        "port": { "default": "3241" }
+        "host": {
+          "default": "localhost"
+        },
+        "port": {
+          "default": "3241"
+        }
       }
     }
   ],
   "paths": {
+    "/api/health": {
+      "get": {
+        "summary": "Whether the server runs",
+        "operationId": "getHealth",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "It runs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
+          }
+        }
+      }
+    },
     "/api/status": {
       "get": {
         "summary": "Server status and metrics",
@@ -25,7 +62,9 @@
             "description": "Server status",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/StatusResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/StatusResponse"
+                }
               }
             }
           },
@@ -33,9 +72,20 @@
             "description": "Internal error",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
           }
         }
       }
@@ -52,10 +102,21 @@
               "application/json": {
                 "schema": {
                   "type": "array",
-                  "items": { "$ref": "#/components/schemas/DeviceResponse" }
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceResponse"
+                  }
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
           }
         }
       }
@@ -70,48 +131,20 @@
             "description": "Server configuration",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiConfig" }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "summary": "Update server configuration",
-        "description": "Partially update server configuration. Only the fields included in the request body are changed. Port values are validated and return a structured 400 error if out of range.",
-        "operationId": "putConfig",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/ConfigUpdateRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Updated configuration",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiConfig" }
+                "schema": {
+                  "$ref": "#/components/schemas/ApiConfig"
+                }
               }
             }
           },
-          "400": {
-            "description": "Validation error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorResponse" }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
-          "500": {
-            "description": "Internal error",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorResponse" }
-              }
-            }
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
           }
         }
       }
@@ -125,7 +158,9 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/ConnectRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/ConnectRequest"
+              }
             }
           }
         },
@@ -134,7 +169,9 @@
             "description": "Device imported successfully",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ConnectResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectResponse"
+                }
               }
             }
           },
@@ -142,9 +179,20 @@
             "description": "Import failed",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
           }
         }
       }
@@ -158,7 +206,9 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/DisconnectRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/DisconnectRequest"
+              }
             }
           }
         },
@@ -170,7 +220,9 @@
             "description": "Device not found",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
               }
             }
           },
@@ -178,9 +230,20 @@
             "description": "Disconnect failed",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiErrorResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
           }
         }
       }
@@ -194,7 +257,9 @@
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/ScanRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/ScanRequest"
+              }
             }
           }
         },
@@ -205,10 +270,65 @@
               "application/json": {
                 "schema": {
                   "type": "array",
-                  "items": { "$ref": "#/components/schemas/DiscoveredServer" }
+                  "items": {
+                    "$ref": "#/components/schemas/DiscoveredServer"
+                  }
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
+          }
+        }
+      }
+    },
+    "/api/scan/tailscale": {
+      "post": {
+        "summary": "Discover USB/IP servers in the tailnet",
+        "description": "Asks the Tailscale client on this machine for its online peers and lists those that answer a USB/IP device list request. Peer data is only returned to the caller, and the response has no CORS headers, so other web sites cannot read it.",
+        "operationId": "postScanTailscale",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TailscaleScanRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "List of discovered servers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TailscaleServer"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Tailscale is not installed or not connected"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
           }
         }
       }
@@ -217,7 +337,21 @@
       "get": {
         "summary": "WebSocket event stream",
         "description": "Upgrade to WebSocket. Streams real-time events as JSON text frames:\n\n- `connected` — WebSocket handshake complete\n- `latency` — per-URB round-trip latency sample\n  ```json\n  {\"type\":\"latency\",\"payload\":{\"time\":\"12:34:56\",\"latency_us\":450,\"device\":\"1-1\"}}\n  ```\n- `error` — a server error occurred\n\nEach frame is a JSON object with `type` (string) and `payload` (object) fields.",
-        "operationId": "wsEvents"
+        "operationId": "wsEvents",
+        "responses": {
+          "101": {
+            "description": "The connection is now a WebSocket"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
+          }
+        }
       }
     },
     "/api/openapi.json": {
@@ -235,6 +369,15 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "421": {
+            "$ref": "#/components/responses/WrongHost"
           }
         }
       }
@@ -244,7 +387,13 @@
     "schemas": {
       "StatusResponse": {
         "type": "object",
-        "required": ["status", "uptime_seconds", "active_connections", "urb_throughput", "error_count"],
+        "required": [
+          "status",
+          "uptime_seconds",
+          "active_connections",
+          "urb_throughput",
+          "error_count"
+        ],
         "properties": {
           "status": {
             "type": "string",
@@ -275,7 +424,14 @@
       },
       "DeviceResponse": {
         "type": "object",
-        "required": ["busid", "vid", "pid", "speed", "status", "path"],
+        "required": [
+          "busid",
+          "vid",
+          "pid",
+          "speed",
+          "status",
+          "path"
+        ],
         "properties": {
           "busid": {
             "type": "string",
@@ -317,7 +473,12 @@
       },
       "ApiConfig": {
         "type": "object",
-        "required": ["bind_address", "port", "api_port", "encryption_enabled"],
+        "required": [
+          "bind_address",
+          "port",
+          "api_port",
+          "encryption_enabled"
+        ],
         "properties": {
           "bind_address": {
             "type": "string",
@@ -345,46 +506,21 @@
           }
         }
       },
-      "ConfigUpdateRequest": {
-        "type": "object",
-        "description": "Partial update to server configuration. Only included fields are changed.",
-        "properties": {
-          "bind_address": {
-            "type": "string",
-            "description": "Server bind address"
-          },
-          "port": {
-            "type": "integer",
-            "description": "Wire port: USB/IP TCP port",
-            "minimum": 1,
-            "maximum": 65535,
-            "example": 3240
-          },
-          "api_port": {
-            "type": "integer",
-            "description": "API port: REST API and WebSocket port",
-            "minimum": 1,
-            "maximum": 65535,
-            "example": 3241
-          },
-          "encryption_enabled": {
-            "type": "boolean",
-            "description": "Whether AES-256-GCM encryption is enabled"
-          }
-        }
-      },
       "ConnectRequest": {
         "type": "object",
-        "required": ["host", "port", "busid"],
+        "required": [
+          "host",
+          "busid"
+        ],
         "properties": {
           "host": {
             "type": "string",
-            "description": "Remote server hostname or IP",
+            "description": "Host name or IP address of the server, optionally with :port",
             "example": "192.168.1.100"
           },
           "port": {
             "type": "integer",
-            "description": "Remote server wire port",
+            "description": "Wire port of the server; overrides one given in host. Default 3240",
             "minimum": 1,
             "maximum": 65535,
             "example": 3240
@@ -398,7 +534,12 @@
       },
       "ConnectResponse": {
         "type": "object",
-        "required": ["busid", "vid", "pid", "status"],
+        "required": [
+          "busid",
+          "vid",
+          "pid",
+          "status"
+        ],
         "properties": {
           "busid": {
             "type": "string",
@@ -424,12 +565,71 @@
       },
       "DisconnectRequest": {
         "type": "object",
-        "required": ["busid"],
+        "required": [
+          "busid"
+        ],
         "properties": {
           "busid": {
             "type": "string",
             "description": "Device bus ID to disconnect",
             "example": "1-1"
+          }
+        }
+      },
+      "TailscaleScanRequest": {
+        "type": "object",
+        "properties": {
+          "port": {
+            "type": "integer",
+            "default": 3240,
+            "description": "Port to try on every peer"
+          }
+        }
+      },
+      "TailscaleServer": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "MagicDNS name, or the address if there is none"
+          },
+          "address": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "os": {
+            "type": "string"
+          },
+          "devices": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of exported devices; null if the server only accepts encrypted clients"
+          },
+          "path": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "peer-relay",
+                  "derp",
+                  "unknown"
+                ]
+              },
+              "via": {
+                "type": "string",
+                "description": "Address or DERP region; absent if unknown"
+              }
+            }
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "Traffic takes a detour, which adds latency"
           }
         }
       },
@@ -449,7 +649,11 @@
       },
       "DiscoveredServer": {
         "type": "object",
-        "required": ["host", "port", "txt"],
+        "required": [
+          "host",
+          "port",
+          "txt"
+        ],
         "properties": {
           "host": {
             "type": "string",
@@ -464,14 +668,23 @@
           "txt": {
             "type": "object",
             "description": "mDNS TXT record key-value pairs",
-            "additionalProperties": { "type": "string" },
-            "example": { "version": "0.1.0", "devices": "2" }
+            "additionalProperties": {
+              "type": "string"
+            },
+            "example": {
+              "version": "0.1.0",
+              "devices": "2"
+            }
           }
         }
       },
       "ApiErrorResponse": {
         "type": "object",
-        "required": ["correlation_id", "category", "message"],
+        "required": [
+          "correlation_id",
+          "category",
+          "message"
+        ],
         "properties": {
           "correlation_id": {
             "type": "string",
@@ -490,6 +703,50 @@
           }
         }
       }
+    },
+    "securitySchemes": {
+      "token": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The token printed by `usbip-server token`. For the WebSocket, send it as the subprotocol `anyplug.token.TOKEN` together with `anyplug.events`."
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "The token is missing or wrong",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApiErrorResponse"
+            }
+          }
+        }
+      },
+      "ForbiddenOrigin": {
+        "description": "The request comes from a web page of an origin that is not allowed (`--api-allow-origin`)",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApiErrorResponse"
+            }
+          }
+        }
+      },
+      "WrongHost": {
+        "description": "The Host header names a host that is not allowed (`--api-allow-host`)",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApiErrorResponse"
+            }
+          }
+        }
+      }
     }
-  }
+  },
+  "security": [
+    {
+      "token": []
+    }
+  ]
 }

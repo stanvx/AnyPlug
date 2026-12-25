@@ -4,6 +4,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.anyplug.client.ClientSupport
 import com.anyplug.model.DiscoveredServer
 import com.anyplug.model.LocalUsbDevice
 import com.anyplug.model.RemoteDevice
@@ -197,6 +198,7 @@ class TvLeanbackScreenTest {
                 localDevices = emptyList(),
                 isServiceRunning = false,
                 serviceModeText = "",
+                clientSupport = ClientSupport.ROOTED,
             )
         }
         composeTestRule.onNodeWithText("192.168.1.100").assertExists()
@@ -214,10 +216,31 @@ class TvLeanbackScreenTest {
                 localDevices = emptyList(),
                 isServiceRunning = false,
                 serviceModeText = "",
+                clientSupport = ClientSupport.ROOTED,
             )
         }
         composeTestRule.onNodeWithText("Manual Connection").assertExists()
-        composeTestRule.onNodeWithText("Connect").assertExists()
+        composeTestRule.onNodeWithText("Show devices").assertExists()
+    }
+
+    @Test
+    fun leanbackScreen_offersNoConnectionWhenDeviceCanOnlyShare() {
+        composeTestRule.setContent {
+            TvLeanbackScreen(
+                onStartServer = {},
+                onStopService = {},
+                onConnectToServer = { _, _ -> },
+                discoveredServers = emptyList(),
+                localDevices = emptyList(),
+                isServiceRunning = false,
+                serviceModeText = "",
+                clientSupport = ClientSupport.SHARE_ONLY,
+            )
+        }
+        composeTestRule.onNodeWithText(ClientSupport.SHARE_ONLY.title).assertExists()
+        composeTestRule.onNodeWithText(ClientSupport.SHARE_ONLY.message).assertExists()
+        composeTestRule.onNodeWithText("Manual Connection").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Connect").assertDoesNotExist()
     }
 
     @Test

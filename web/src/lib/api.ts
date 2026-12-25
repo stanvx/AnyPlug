@@ -1,6 +1,7 @@
 import type { Device, ServerStatus, ServerConfig, ConnectRequest, DisconnectRequest, ScanResult, DiscoveredServer, RemoteDevice } from './types';
 
 const LS_KEY = 'anyplug_api_url';
+const TOKEN_KEY = 'anyplug_api_token';
 
 export function getApiBase(): string {
   if (typeof window === 'undefined') {
@@ -13,17 +14,60 @@ export function setApiBase(url: string): void {
   localStorage.setItem(LS_KEY, url);
 }
 
+// The token gives full control over the server, so it only lives as long as the
+// browser tab, and never becomes part of a URL.
+export function getApiToken(): string {
+  return typeof window === 'undefined' ? '' : sessionStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setApiToken(token: string): void {
+  if (token) {
+    sessionStorage.setItem(TOKEN_KEY, token);
+  } else {
+    sessionStorage.removeItem(TOKEN_KEY);
+  }
+}
+
+/** The server does not accept the token, or there is none. */
+export class UnauthorizedError extends Error {
+  constructor() {
+    super('The server did not accept the token');
+    this.name = 'UnauthorizedError';
+  }
+}
+
+/** Sent on `window` when a request was refused, so that the login appears. */
+export const UNAUTHORIZED_EVENT = 'anyplug-unauthorized';
+
 async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
-  const base = getApiBase();
-  const res = await fetch(`${base}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...options?.headers },
+  const token = getApiToken();
+  const res = await fetch(`${getApiBase()}${path}`, {
     ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...options?.headers,
+    },
   });
+  if (res.status === 401) {
+    setApiToken('');
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    throw new UnauthorizedError();
+  }
   if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`API ${res.status}: ${body}`);
+    throw new Error(errorMessage(res.status, await res.text()));
   }
   return res.json();
+}
+
+function errorMessage(status: number, body: string): string {
+  try {
+    const { message } = JSON.parse(body);
+    if (typeof message === 'string') return message;
+  } catch {
+    // Not from the API, perhaps from a proxy.
+  }
+  return `API ${status}: ${body}`;
 }
 
 export async function getStatus(): Promise<ServerStatus> {
@@ -36,13 +80,6 @@ export async function getDevices(): Promise<Device[]> {
 
 export async function getConfig(): Promise<ServerConfig> {
   return apiFetch<ServerConfig>('/api/config');
-}
-
-export async function updateConfig(config: Partial<ServerConfig>): Promise<ServerConfig> {
-  return apiFetch<ServerConfig>('/api/config', {
-    method: 'PUT',
-    body: JSON.stringify(config),
-  });
 }
 
 export async function scanServers(): Promise<ScanResult> {
@@ -122,8 +159,10 @@ export async function disconnectDevice(req: DisconnectRequest): Promise<void> {
 }
 
 export function connectEventsWebSocket(): WebSocket {
-  const base = getApiBase();
-  const host = base.replace(/^https?:\/\//, '');
-  const protocol = base.startsWith('https') ? 'wss:' : 'ws:';
-  return new WebSocket(`${protocol}//${host}/api/events`);
+  const base = new URL(getApiBase() || window.location.origin);
+  const protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+  // Browsers cannot set headers here. The server answers with the first
+  // protocol and does not repeat the token.
+  const protocols = ['anyplug.events', `anyplug.token.${getApiToken()}`];
+  return new WebSocket(`${protocol}//${base.host}/api/events`, protocols);
 }

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- USB Host API for USB/IP passthrough (optional so TV can act as pure client) -->
+    <!-- USB Host API for USB/IP passthrough (optional: some TVs have no USB host port) -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -25,6 +25,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="AnyPlug TV"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@style/Theme.Leanback">
 
         <activity

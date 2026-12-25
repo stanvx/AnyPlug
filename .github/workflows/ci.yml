@@ -1,9 +1,5 @@
-# ─── CI: Continuous Integration ─────────────────────────────
-# Runs on every push and pull request to the default branch.
-#   • cargo check  – fast compilation check for Rust crates
-#   • cargo test   – unit + integration tests for all Rust crates
-#   • gradle lint  – Android lint for correctness, security & performance
-# ────────────────────────────────────────────────────────────────
+# Continuous integration for everything except the Android apps, which
+# android-build.yml covers, and the end-to-end tests in e2e-linux.yml.
 
 name: CI
 
@@ -12,54 +8,207 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Enough for a readable backtrace, and much faster to build, link and cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  # ── Rust: cargo check & test ──────────────────────────────
-  rust:
-    name: Rust (cargo check + test)
-    runs-on: ubuntu-latest
+  lint:
+    name: Rust format and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-
-      - name: cargo check (all crates)
-        run: cargo check --workspace --exclude anyplug
-
-      - name: cargo test (all crates)
-        run: cargo test --workspace --exclude anyplug
-
-  # ── Android: Gradle lint ──────────────────────────────────
-  android:
-    name: Android (gradle lint)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: "17"
-          distribution: "temurin"
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK
+      - run: ci/setup-rust.sh clippy rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      # The anyplug crate (windows/) only builds on Windows.
+      - name: clippy
+        if: success() || failure()
+        run: cargo clippy --locked --workspace --exclude anyplug --all-targets -- -D warnings
+      # The iOS app uses the server library without libusb.
+      - name: Library and bindings of the iOS app
+        if: success() || failure()
         run: |
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;27.0.12077973"
-          echo "ndk.dir=$ANDROID_HOME/ndk/27.0.12077973" >> android/local.properties
+          cargo clippy --locked -p usbip-server --no-default-features --lib -- -D warnings
+          cargo fmt --manifest-path ios/rust/Cargo.toml --all -- --check
+          cargo clippy --locked --manifest-path ios/rust/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path ios/rust/Cargo.toml
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x android/gradlew || true
+  test:
+    name: Rust ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-24.04
+            packages: --workspace --exclude anyplug
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            packages: --workspace --exclude anyplug
+          - name: macOS
+            os: macos-latest
+            packages: --workspace --exclude anyplug
+          - name: Windows
+            os: windows-latest
+            packages: --workspace
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci/setup-rust.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: cargo build --locked ${{ matrix.packages }}
+      - name: Test
+        run: cargo test --locked ${{ matrix.packages }}
+      # Both architectures, one of which no test machine has, and the files
+      # around them. In this job because macOS runners are scarce: a job of its
+      # own waits in the queue for longer than it runs.
+      - name: Type-check client and server for both macOS architectures
+        if: runner.os == 'macOS' && !cancelled()
+        env:
+          PKG_CONFIG_LIBDIR: /nonexistent # the bundled libusb, as in a release
+        run: |
+          rustup component add clippy
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup target add "${target}"
+            cargo clippy --locked --target "${target}" -p usbip-client -p usbip-server -- -D warnings
+          done
+      - name: macOS property lists
+        if: runner.os == 'macOS' && !cancelled()
+        run: plutil -lint macos/*.plist macos/client.entitlements
 
-      - name: Run lint (debug)
-        run: cd android && ./gradlew lintDebug --no-daemon
-        continue-on-error: true
+  # The static ARM binaries that a release ships. Built here too, so that a
+  # broken cross build shows up in a pull request and not on a tag. The x86_64
+  # one is built and exercised by e2e-linux.yml.
+  static-arm:
+    name: Static ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl
+            qemu: qemu-aarch64-static
+          - target: armv7-unknown-linux-musleabihf
+            qemu: qemu-arm-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci/setup-rust.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - run: ci/setup-zigbuild.sh
+      - run: ci/build-static.sh "${{ matrix.target }}"
+      - name: The binaries start
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+          for name in usbip-server usbip-client; do
+            "${{ matrix.qemu }}" "target/${{ matrix.target }}/release/${name}" --help
+          done
+
+  installer:
+    name: Linux installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci/setup-rust.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p usbip-server -p usbip-client
+      - run: sudo ci/test-installer.sh target/debug
+      - name: Commands and links in the documentation
+        if: success() || failure()
+        run: python3 ci/check-docs.py target/debug
+
+  # XcodeGen makes the project from ios/project.yml, and the project builds its
+  # Rust library with ios/build-rust.sh.
+  ios:
+    name: iOS app
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      IOS_SCHEME: AnyPlug
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          ci/setup-rust.sh
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ios/rust
+      - name: Generate the Xcode project
+        run: |
+          brew install --quiet xcodegen
+          cd ios && xcodegen generate
+      - name: Build for the simulator
+        run: |
+          project="$(compgen -G 'ios/*.xcodeproj' | head -n 1)"
+          xcodebuild -project "${project}" -scheme "${IOS_SCHEME}" -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build
+
+  web:
+    name: Web console
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global pnpm@10.28.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      # Type errors fail the build.
+      - name: Build
+        if: success() || failure()
+        run: pnpm build
+
+  scripts:
+    name: CI scripts and workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install linters
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/lint"
+          "${RUNNER_TEMP}/lint/bin/pip" install --quiet --disable-pip-version-check \
+            shellcheck-py==0.12.0.1 actionlint-py==1.7.12.25
+          echo "${RUNNER_TEMP}/lint/bin" >> "${GITHUB_PATH}"
+      - name: shellcheck
+        run: |
+          shellcheck -x ci/*.sh ci/e2e/*.sh packaging/install.sh homeassistant/addon/run.sh
+          shellcheck -s dash ci/e2e/init
+      - name: actionlint
+        run: actionlint
+        env:
+          SHELLCHECK_OPTS: --severity=warning
+      - name: Tests of the end-to-end harness
+        run: python3 ci/e2e/test_harness.py
