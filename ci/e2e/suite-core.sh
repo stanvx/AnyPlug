@@ -2,6 +2,8 @@
 # Each test_NAME runs in its own process; see run-suite.sh and lib.sh.
 # shellcheck shell=sh
 
+GAMEPAD_ID=1209:0001
+
 attach_hid() {
     gadget_hid
     server_start

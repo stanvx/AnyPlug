@@ -59,7 +59,7 @@ reserves for private tests. It **must not be released like this**. Get a product
 ID, for example from [pid.codes](https://pid.codes/howto/) (free for open source
 projects), and change `VENDOR_ID` and `PRODUCT_ID` in
 `server/usbip-server/src/virtual_gamepad/descriptors.rs` and `GAMEPAD_ID` in
-`ci/e2e/lib.sh`.
+`ci/e2e/suite-core.sh`.
 
 ## Latency
 

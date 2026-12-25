@@ -49,7 +49,7 @@ jobs:
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(ls -d "$ANDROID_HOME/cmdline-tools/"*/bin/sdkmanager 2>/dev/null | head -1)
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -path "*/bin/sdkmanager" -print -quit)
           fi
           if [ ! -x "$SDKMANAGER" ]; then
             echo "::error::sdkmanager not found"
