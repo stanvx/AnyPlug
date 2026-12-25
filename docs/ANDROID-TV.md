@@ -2,7 +2,7 @@
 
 Using USB/IP passthrough on Android TV / Google TV devices to share or import USB game controllers and input devices.
 
-> **Target Devices:** NVIDIA Shield TV, Google Chromecast with Google TV, Sony Bravia TVs (Android TV), Xiaomi Mi Box, and other Android TV 10+ devices.
+> **Target Devices:** NVIDIA Shield TV, Google Chromecast with Google TV, Sony Bravia TVs (Android TV), Xiaomi Mi Box, and other Android TV 8+ devices.
 > **Module:** `android/tv/` — Compose UI for TV with d-pad navigation
 
 ---
@@ -16,13 +16,13 @@ Using USB/IP passthrough on Android TV / Google TV devices to share or import US
 | NVIDIA Shield TV Pro (2019) | Full | Yes | Best option — multiple USB ports |
 | NVIDIA Shield TV (2017) | Full | Yes | USB 3.0 + Micro-USB OTG |
 | Google Chromecast w/ Google TV | Limited | Needs powered hub | Only 1 USB-C port |
-| Sony Bravia (Android TV 10+) | Full | Built-in USB-A | Check model specs |
+| Sony Bravia (Android TV 8+) | Full | Built-in USB-A | Check model specs |
 | Xiaomi Mi Box S | Limited | USB 2.0 only | May under-power high-power devices |
 | TCL / Hisense Android TVs | Varies | Varies | Check USB port power rating |
 
 ### Requirements
 
-- Android TV OS 10+ (API 29)
+- Android TV OS 8.0+ (API 26)
 - USB Host mode support (standard on most Android TV devices)
 - 2 GB RAM minimum (4 GB recommended)
 - USB OTG cable if device uses Micro-USB / USB-C
