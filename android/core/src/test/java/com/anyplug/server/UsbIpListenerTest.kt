@@ -139,6 +139,19 @@ class UsbIpListenerTest {
     }
 
     @Test
+    fun `silent connections of one computer are limited`() {
+        val silent = List(6) { Peer() }
+        val dropped = silent.count {
+            it.socket.soTimeout = 200
+            runCatching { it.input.read() }.getOrNull() == -1
+        }
+        assertEquals(2, dropped)
+        silent[0].import()
+        // An import no longer counts, so there is room for another one.
+        Peer().send(UsbIpWire.encodeOpCommon(UsbIpWire.OP_REQ_DEVLIST))
+    }
+
+    @Test
     fun `unknown request gets an error reply`() {
         val peer = Peer()
         peer.send(UsbIpWire.encodeOpCommon(0x8099))

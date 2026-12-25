@@ -108,6 +108,10 @@ program holds the device. Look at its log.
 - A device comes back after disconnecting: the driver reconnects by itself if
   AnyPlug was killed. Run `usbip detach --all` from usbip-win2.
 
+**Linux client, a device stays after the client was killed**: starting the
+client again detaches it. So does `sudo usbip detach -p 0`, with the port from
+`usbip port`.
+
 **Windows server, `access denied`**: another driver uses the device; being
 administrator does not help. See
 [which devices can be shared](SETUP.md#which-devices-can-be-shared).
@@ -143,7 +147,7 @@ server as root. If it does, close virtual machines and replug the device.
 |---|---|
 | Linux service | `journalctl -u usbip-server` or `-u usbip-client` |
 | macOS service | `/var/log/anyplug-server.log` |
-| Windows service | `%PROGRAMDATA%\AnyPlug\service.log`, for the current run |
+| Windows service | `%SystemRoot%\System32\config\systemprofile\AppData\Roaming\AnyPlug\service.log` (as administrator), for the current run |
 | Android | `adb logcat --pid=$(adb shell pidof com.anyplug)` while the app runs |
 | Started by hand | on the screen |
 

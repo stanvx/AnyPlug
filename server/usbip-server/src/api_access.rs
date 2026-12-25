@@ -22,6 +22,7 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::Router;
 use tower_http::cors::CorsLayer;
+use tracing::warn;
 
 use usbip_core::error::{ErrorKind, UsbIpResult};
 use usbip_core::state::StateDir;
@@ -48,7 +49,27 @@ pub struct ApiOptions {
 
 /// The token of this installation, created the first time.
 pub fn token(state: &StateDir, renew: bool) -> UsbIpResult<String> {
-    if let Some(token) = std::env::var(TOKEN_VARIABLE).ok().filter(|t| !t.is_empty()) {
+    if let Some(token) = token_from_environment()? {
+        if renew {
+            return Err(ErrorKind::InvalidMessage(format!(
+                "the token is set by {TOKEN_VARIABLE}; change it there and restart the server"
+            ))
+            .into());
+        }
+        return Ok(token);
+    }
+    let _lock = state.lock()?;
+    if let (false, Some(token)) = (renew, read_token(state)?) {
+        return Ok(token);
+    }
+    let token = usbip_core::state::random_token()?;
+    state.write(TOKEN_FILE, &token)?;
+    Ok(token)
+}
+
+fn token_from_environment() -> UsbIpResult<Option<String>> {
+    let token = std::env::var(TOKEN_VARIABLE).ok().filter(|t| !t.is_empty());
+    if let Some(token) = &token {
         let printable = token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
         if token.len() < MIN_TOKEN_LENGTH || !printable {
             return Err(ErrorKind::InvalidMessage(format!(
@@ -56,24 +77,49 @@ pub fn token(state: &StateDir, renew: bool) -> UsbIpResult<String> {
             ))
             .into());
         }
-        return Ok(token);
     }
-    let _lock = state.lock()?;
-    if let (false, Some(token)) = (renew, state.read(TOKEN_FILE)?) {
-        let token = token.trim().to_string();
-        if token.len() >= MIN_TOKEN_LENGTH {
-            return Ok(token);
-        }
-    }
-    let token = usbip_core::state::random_token()?;
-    state.write(TOKEN_FILE, &token)?;
     Ok(token)
 }
 
-/// The rules, fixed when the server starts.
+fn read_token(state: &StateDir) -> UsbIpResult<Option<String>> {
+    let token = state.read(TOKEN_FILE)?.map(|token| token.trim().to_string());
+    Ok(token.filter(|token| token.len() >= MIN_TOKEN_LENGTH))
+}
+
+/// Where the token is looked up for each request.
+#[derive(Debug, Clone)]
+pub enum TokenSource {
+    Fixed(String),
+    /// Read every time, so that a renewed token replaces the old one at once.
+    File(StateDir),
+}
+
+impl TokenSource {
+    /// The token of this installation, created if there is none yet.
+    pub fn open(state: StateDir) -> UsbIpResult<Self> {
+        let token = token(&state, false)?;
+        Ok(match token_from_environment()? {
+            Some(_) => Self::Fixed(token),
+            None => Self::File(state),
+        })
+    }
+
+    fn matches(&self, given: &str) -> bool {
+        let expected = match self {
+            Self::Fixed(token) => Some(token.clone()),
+            Self::File(state) => read_token(state).unwrap_or_else(|e| {
+                warn!("cannot read the API token: {}", e.kind());
+                None
+            }),
+        };
+        expected.is_some_and(|expected| same(given.as_bytes(), expected.as_bytes()))
+    }
+}
+
+/// The rules, fixed when the server starts, except for a renewed token.
 #[derive(Debug)]
 pub struct ApiAccess {
-    token: String,
+    token: TokenSource,
     hosts: Vec<String>,
     origins: Vec<String>,
 }
@@ -81,7 +127,7 @@ pub struct ApiAccess {
 impl ApiAccess {
     /// `allowed_origins` are like `http://localhost:3000`, without a path.
     pub fn new(
-        token: String,
+        token: TokenSource,
         allowed_hosts: &[String],
         allowed_origins: &[String],
     ) -> UsbIpResult<Self> {
@@ -163,7 +209,7 @@ impl ApiAccess {
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(','))
             .find_map(|protocol| protocol.trim().strip_prefix(TOKEN_PROTOCOL_PREFIX));
-        bearer.or(protocol).is_some_and(|token| same(token.as_bytes(), self.token.as_bytes()))
+        bearer.or(protocol).is_some_and(|token| self.token.matches(token))
     }
 }
 
@@ -222,7 +268,8 @@ mod tests {
 
     fn access() -> ApiAccess {
         let origins = ["http://console.example:3000/".to_string()];
-        ApiAccess::new("secret".into(), &["Pi.lan".to_string()], &origins).unwrap()
+        ApiAccess::new(TokenSource::Fixed("secret".into()), &["Pi.lan".to_string()], &origins)
+            .unwrap()
     }
 
     #[test]
@@ -249,7 +296,10 @@ mod tests {
             assert!(!access.accepts_origin(origin, "localhost:3241"), "{origin}");
         }
         for bad in ["*", "localhost:3000", "http://a/b", "ftp://a"] {
-            assert!(ApiAccess::new(String::new(), &[], &[bad.to_string()]).is_err(), "{bad}");
+            assert!(
+                ApiAccess::new(TokenSource::Fixed(String::new()), &[], &[bad.to_string()]).is_err(),
+                "{bad}"
+            );
         }
     }
 
@@ -259,9 +309,12 @@ mod tests {
         let state = StateDir::open(Some(dir.path())).unwrap();
         let first = token(&state, false).unwrap();
         assert_eq!(first.len(), 64);
+        let running = TokenSource::open(state.clone()).unwrap();
+        assert!(running.matches(&first));
         assert_eq!(token(&state, false).unwrap(), first);
         let second = token(&state, true).unwrap();
         assert_ne!(second, first);
+        assert!(running.matches(&second) && !running.matches(&first));
         assert_eq!(token(&state, false).unwrap(), second);
     }
 }

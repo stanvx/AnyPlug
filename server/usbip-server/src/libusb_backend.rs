@@ -4,6 +4,7 @@
 //! unsafe.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -432,6 +433,8 @@ type StateJob = (StateRequest, Completion);
 struct LibusbSession {
     busid: String,
     device: Arc<OpenDevice>,
+    /// Set by `close`, so that requests still queued are not carried out.
+    closing: Arc<AtomicBool>,
     /// Queue for [`StateRequest`]s, which block. Closed on `close`.
     jobs: Mutex<Option<mpsc::Sender<StateJob>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -450,9 +453,12 @@ impl LibusbSession {
         });
         let (jobs, queue) = mpsc::channel::<StateJob>();
         let worker_device = device.clone();
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = closing.clone();
         let worker = std::thread::Builder::new().name("usb-config".into()).spawn(move || {
             for (request, done) in queue {
-                let status = worker_device.apply(request);
+                let closing = worker_closing.load(Ordering::Acquire);
+                let status = if closing { ESHUTDOWN } else { worker_device.apply(request) };
                 done.complete(UrbCompletion::error(status));
             }
         })?;
@@ -460,6 +466,7 @@ impl LibusbSession {
         Ok(Self {
             busid: busid.into(),
             device,
+            closing,
             jobs: Mutex::new(Some(jobs)),
             worker: Mutex::new(Some(worker)),
         })
@@ -505,6 +512,7 @@ impl UsbSession for LibusbSession {
         if jobs.is_none() {
             return;
         }
+        self.closing.store(true, Ordering::Release);
         drop(jobs);
         self.device.io.shutdown();
         if let Some(worker) = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take() {

@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unless `--api-allow-origin` names them. The web console asks for the token.
 - The encryption of earlier versions, whose key exchange was not authenticated,
   is no longer accepted. `--encrypt` now requires pairing.
+- `PUT /api/config` is gone and the console's configuration page is read-only.
+  Saving there reported success without changing anything.
 - mDNS announcements list devices only with `--allow-unpaired`.
 - Containers keep their state in the volume `/var/lib/anyplug`.
 - **Breaking: `packaging/install.sh` replaces the scripts for Raspberry Pi,

@@ -114,7 +114,9 @@ impl Connection {
                     warn!("{addr} is now {:?}, it used to be {:?}", server.name, expected.name);
                 }
                 // From now on this address is not used without protection.
-                keyring.record_address(&server.key, &addr.to_string())?;
+                if let Err(e) = keyring.record_address(&server.key, &addr.to_string()) {
+                    warn!("cannot remember that {addr} is {:?}: {}", server.name, e.kind());
+                }
             }
             debug!(server = %server.name, plain_urbs, "authenticated");
         }
@@ -251,19 +253,25 @@ async fn connect(addr: &ServerAddr, config: &ClientConfig) -> UsbIpResult<TcpStr
 }
 
 /// Without a place for keys this computer cannot be paired with anything, which
-/// only matters if the user asks for it.
+/// only matters if the user asks for it. Keys that exist but cannot be read are an
+/// error, since a paired server would otherwise be used without protection.
 fn open_keyring(config: &ClientConfig) -> UsbIpResult<Option<Keyring>> {
     use std::io::ErrorKind::{NotFound, PermissionDenied, ReadOnlyFilesystem};
     match Keyring::open(config.state_dir.as_deref()) {
         Ok(keyring) => Ok(Some(keyring)),
-        Err(e) if config.security == Security::Auto => match e.kind() {
-            ErrorKind::Io(io)
-                if matches!(io.kind(), NotFound | PermissionDenied | ReadOnlyFilesystem) =>
-            {
-                warn!("cannot use the keys of paired servers: {io}");
-                Ok(None)
-            },
-            _ => Err(e),
+        Err(e)
+            if config.security == Security::Auto
+                && !Keyring::may_exist(config.state_dir.as_deref()) =>
+        {
+            match e.kind() {
+                ErrorKind::Io(io)
+                    if matches!(io.kind(), NotFound | PermissionDenied | ReadOnlyFilesystem) =>
+                {
+                    warn!("cannot use the keys of paired servers: {io}");
+                    Ok(None)
+                },
+                _ => Err(e),
+            }
         },
         Err(e) => Err(e),
     }

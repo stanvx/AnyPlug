@@ -147,62 +147,6 @@
             "$ref": "#/components/responses/WrongHost"
           }
         }
-      },
-      "put": {
-        "summary": "Update server configuration",
-        "description": "Partially update server configuration. Only the fields included in the request body are changed. Port values are validated and return a structured 400 error if out of range.",
-        "operationId": "putConfig",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ConfigUpdateRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Updated configuration",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiConfig"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Validation error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/ForbiddenOrigin"
-          },
-          "421": {
-            "$ref": "#/components/responses/WrongHost"
-          }
-        }
       }
     },
     "/api/connect": {
@@ -559,34 +503,6 @@
             "type": "boolean",
             "description": "Whether AES-256-GCM encryption is enabled for USB/IP traffic",
             "example": false
-          }
-        }
-      },
-      "ConfigUpdateRequest": {
-        "type": "object",
-        "description": "Partial update to server configuration. Only included fields are changed.",
-        "properties": {
-          "bind_address": {
-            "type": "string",
-            "description": "Server bind address"
-          },
-          "port": {
-            "type": "integer",
-            "description": "Wire port: USB/IP TCP port",
-            "minimum": 1,
-            "maximum": 65535,
-            "example": 3240
-          },
-          "api_port": {
-            "type": "integer",
-            "description": "API port: REST API and WebSocket port",
-            "minimum": 1,
-            "maximum": 65535,
-            "example": 3241
-          },
-          "encryption_enabled": {
-            "type": "boolean",
-            "description": "Whether AES-256-GCM encryption is enabled"
           }
         }
       },

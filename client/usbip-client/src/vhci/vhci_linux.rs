@@ -9,19 +9,25 @@
 //! `sockfd` must be open in the process that writes it. The kernel takes its
 //! own reference, so the descriptor can be closed afterwards.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use usbip_core::error::{ErrorKind, UsbIpError, UsbIpResult};
 use usbip_core::protocol::UsbIpDeviceEntry;
 
 use super::{AttachStream, VhciBackend, VhciPort};
+
+#[path = "vhci_linux_records.rs"]
+mod records;
+use records::{Attached, Record};
 
 const SYSFS_PATH: &str = "/sys/devices/platform/vhci_hcd.0";
 
@@ -44,12 +50,17 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub(super) struct LinuxVhciBackend {
     sysfs: PathBuf,
+    /// Directory for [`records`], if there is a place for it.
+    records: Option<PathBuf>,
+    /// Records of the devices attached by this process, by port.
+    attached: Mutex<HashMap<u32, Record>>,
 }
 
 impl LinuxVhciBackend {
     /// Find the kernel module, loading it if necessary.
     pub(super) fn detect() -> UsbIpResult<Self> {
-        let backend = Self { sysfs: SYSFS_PATH.into() };
+        let records = usbip_core::state::default_path().ok().map(|path| path.join("attached"));
+        let backend = Self { sysfs: SYSFS_PATH.into(), records, attached: Mutex::default() };
         if !backend.is_loaded() {
             info!("loading the vhci-hcd kernel module");
             load_module()?;
@@ -59,7 +70,58 @@ impl LinuxVhciBackend {
                 )));
             }
         }
+        backend.detach_abandoned();
         Ok(backend)
+    }
+
+    /// Detach devices of earlier processes that were killed.
+    fn detach_abandoned(&self) {
+        let Some(directory) = &self.records else { return };
+        let abandoned = match records::take_abandoned(directory) {
+            Ok(abandoned) => abandoned,
+            Err(e) => return debug!("cannot look for devices left attached: {e}"),
+        };
+        for Attached { port, devid, sockfd } in abandoned {
+            // The port may be free by now, or used by somebody else.
+            let is_same = |p: &PortStatus| {
+                (p.number, p.state, p.devid, p.sockfd) == (port, PORT_USED, devid, sockfd)
+            };
+            if !self.ports().is_ok_and(|ports| ports.iter().any(is_same)) {
+                continue;
+            }
+            match self.detach(&VhciPort { port, devid }) {
+                Ok(()) => info!(port, "detached a device that a killed process left attached"),
+                Err(e) => warn!(port, "cannot detach a device left attached: {e}"),
+            }
+        }
+    }
+
+    /// Without a record the device can still be used, so failing is harmless.
+    fn record(
+        &self,
+        stream: &AttachStream,
+        port: u32,
+        devid: u32,
+        sockfd: RawFd,
+    ) -> Option<Record> {
+        // The other end of a relay ends with this process, and the device too.
+        let AttachStream::Tcp(_) = stream else { return None };
+        let attached = Attached { port, devid, sockfd: sockfd.try_into().ok()? };
+        records::record(self.records.as_ref()?, attached)
+            .map_err(|e| debug!("cannot record the attached device: {e}"))
+            .ok()
+    }
+
+    /// The device is no longer attached. Its port may have a new one by now.
+    fn forget(&self, port: &VhciPort) {
+        let mut attached = self.attached();
+        if attached.get(&port.port).is_some_and(|record| record.devid() == port.devid) {
+            attached.remove(&port.port);
+        }
+    }
+
+    fn attached(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Record>> {
+        self.attached.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn is_loaded(&self) -> bool {
@@ -114,8 +176,14 @@ impl VhciBackend for LinuxVhciBackend {
                     "all virtual USB ports of this speed are in use".into(),
                 )));
             };
+            let record = self.record(&stream, port.number, devid, sockfd);
             match self.write("attach", &format!("{} {sockfd} {devid} {speed}", port.number)) {
-                Ok(()) => return Ok(VhciPort { port: port.number, devid }),
+                Ok(()) => {
+                    let mut attached = self.attached();
+                    attached.remove(&port.number);
+                    attached.extend(record.map(|record| (port.number, record)));
+                    return Ok(VhciPort { port: port.number, devid });
+                },
                 Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
                     debug!(port = port.number, "port was taken by someone else");
                 },
@@ -137,18 +205,23 @@ impl VhciBackend for LinuxVhciBackend {
 
     fn detach(&self, port: &VhciPort) -> UsbIpResult<()> {
         if !self.is_attached(port)? {
+            self.forget(port);
             return Ok(());
         }
         match self.write("detach", &port.port.to_string()) {
             Ok(()) => {},
             // The connection ended in the meantime.
-            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                self.forget(port);
+                return Ok(());
+            },
             Err(e) => return Err(explain(e, "detach")),
         }
         // The kernel tears the port down in the background.
         if !wait_until(DETACH_TIMEOUT, || !self.is_attached(port).unwrap_or(false)) {
             return Err(UsbIpError::from(ErrorKind::Timeout));
         }
+        self.forget(port);
         Ok(())
     }
 }
@@ -175,6 +248,7 @@ struct PortStatus {
     number: u32,
     state: u32,
     devid: u32,
+    sockfd: u32,
 }
 
 /// Parse a status file:
@@ -204,7 +278,8 @@ fn parse_port(line: &str) -> Option<PortStatus> {
     let number = columns.next()?.parse().ok()?;
     let state = columns.next()?.parse().ok()?;
     let devid = u32::from_str_radix(columns.nth(1)?, 16).ok()?;
-    Some(PortStatus { hub, number, state, devid })
+    let sockfd = columns.next()?.parse().ok()?;
+    Some(PortStatus { hub, number, state, devid, sockfd })
 }
 
 fn load_module() -> UsbIpResult<()> {

@@ -203,6 +203,7 @@ class TvMainActivity : ComponentActivity() {
 
         val device = intent.usbDeviceExtra() ?: return
         val svc = service ?: return
+        if (!svc.isLastShared(device)) return
         val name = device.productName ?: device.deviceName
         Log.i(TAG, "Reconnect: auto-restarting server for $name (${device.vendorId.toString(16)}:${device.productId.toString(16)})")
         

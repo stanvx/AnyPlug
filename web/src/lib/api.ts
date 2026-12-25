@@ -82,13 +82,6 @@ export async function getConfig(): Promise<ServerConfig> {
   return apiFetch<ServerConfig>('/api/config');
 }
 
-export async function updateConfig(config: Partial<ServerConfig>): Promise<ServerConfig> {
-  return apiFetch<ServerConfig>('/api/config', {
-    method: 'PUT',
-    body: JSON.stringify(config),
-  });
-}
-
 export async function scanServers(): Promise<ScanResult> {
   const data = await apiFetch<ScanResult | DiscoveredServer[]>('/api/scan', {
     method: 'POST',

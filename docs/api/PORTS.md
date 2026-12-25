@@ -79,7 +79,6 @@ usbip-server --api-port 3241
 - `GET  /api/status` — server health and metrics
 - `GET  /api/devices` — list exportable USB devices
 - `GET  /api/config` — read server configuration
-- `PUT  /api/config` — update server configuration
 - `POST /api/connect` — import a device from a remote server
 - `POST /api/disconnect` — release an imported device
 - `POST /api/scan` — discover USB/IP servers on the LAN

@@ -185,7 +185,8 @@ says where they belong in the buffer.
   `CLEAR_FEATURE(ENDPOINT_HALT)`. `SET_ADDRESS` succeeds without effect.
 - Limits: 16 MiB per transfer and 1024 isochronous packets, beyond which the
   connection is closed; 64 MiB and 4096 URBs in flight per client, beyond which
-  URBs fail with `-ENOMEM`.
+  URBs fail with `-ENOMEM`. On Linux and Windows servers, control transfers over
+  4096 bytes fail with `-EINVAL`, a limit of libusb.
 - When a connection ends, all URBs are cancelled, the interfaces released, and
   the original drivers reattached before the device can be imported again.
 

@@ -9,7 +9,8 @@
 //!    buffer) belong to libusb from `libusb_submit_transfer` until the
 //!    completion callback runs. libusb calls back exactly once per successful
 //!    submission, also after cancellation and device removal. The callback
-//!    takes ownership back and frees both.
+//!    takes ownership back and frees both, or submits the transfer again while
+//!    holding the state lock.
 //! 2. `State::active` holds a raw pointer to every transfer owned by libusb.
 //!    It is only dereferenced (to cancel) while the state lock is held, and the
 //!    callback removes the entry under the same lock before freeing. A cancel
@@ -33,7 +34,8 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
 use rusb::constants::{
-    LIBUSB_TRANSFER_ADD_ZERO_PACKET, LIBUSB_TRANSFER_TYPE_BULK, LIBUSB_TRANSFER_TYPE_CONTROL,
+    LIBUSB_ENDPOINT_IN, LIBUSB_TRANSFER_ADD_ZERO_PACKET, LIBUSB_TRANSFER_CANCELLED,
+    LIBUSB_TRANSFER_ERROR, LIBUSB_TRANSFER_TYPE_BULK, LIBUSB_TRANSFER_TYPE_CONTROL,
     LIBUSB_TRANSFER_TYPE_INTERRUPT, LIBUSB_TRANSFER_TYPE_ISOCHRONOUS,
 };
 use rusb::ffi::{
@@ -94,7 +96,34 @@ unsafe impl Send for TransferPtr {}
 #[derive(Default)]
 struct State {
     closed: bool,
-    active: HashMap<u32, TransferPtr>,
+    active: HashMap<u32, ActiveTransfer>,
+}
+
+struct ActiveTransfer {
+    transfer: TransferPtr,
+    /// Whether we asked libusb to cancel it.
+    cancelled: bool,
+}
+
+/// What to do with a transfer that libusb reports as cancelled.
+#[derive(Debug, PartialEq, Eq)]
+enum Cancelled {
+    Report,
+    /// Nothing was lost yet, so nobody needs to know.
+    SubmitAgain,
+    Fail,
+}
+
+/// On macOS, cancelling a transfer also cancels all others of that endpoint.
+/// To the client those must not look as if it had cancelled them itself.
+fn after_cancel(requested: bool, closed: bool, is_plain_in: bool, actual: c_int) -> Cancelled {
+    if requested || closed {
+        Cancelled::Report
+    } else if is_plain_in && actual == 0 {
+        Cancelled::SubmitAgain
+    } else {
+        Cancelled::Fail
+    }
 }
 
 struct Shared {
@@ -209,7 +238,10 @@ impl AsyncHandle {
                 match unsafe { libusb_submit_transfer(transfer.as_ptr()) } {
                     0 => {
                         // The callback may already be waiting for this lock.
-                        state.active.insert(request.id, TransferPtr(transfer));
+                        let transfer = TransferPtr(transfer);
+                        state
+                            .active
+                            .insert(request.id, ActiveTransfer { transfer, cancelled: false });
                         None
                     },
                     code => Some(error_from_libusb(code)),
@@ -229,11 +261,12 @@ impl AsyncHandle {
     /// Request cancellation. The transfer still completes through its
     /// callback. Does nothing if `id` is not in flight.
     pub fn cancel(&self, id: u32) {
-        let state = self.shared.lock();
-        if let Some(transfer) = state.active.get(&id) {
+        let mut state = self.shared.lock();
+        if let Some(active) = state.active.get_mut(&id) {
+            active.cancelled = true;
             // SAFETY: present in `active`, so not freed (rule 2).
             // Errors mean it is already completing.
-            unsafe { libusb_cancel_transfer(transfer.0.as_ptr()) };
+            unsafe { libusb_cancel_transfer(active.transfer.0.as_ptr()) };
         }
     }
 
@@ -241,9 +274,9 @@ impl AsyncHandle {
     pub fn shutdown(&self) {
         let mut state = self.shared.lock();
         state.closed = true;
-        for transfer in state.active.values() {
+        for active in state.active.values() {
             // SAFETY: as in `cancel`.
-            unsafe { libusb_cancel_transfer(transfer.0.as_ptr()) };
+            unsafe { libusb_cancel_transfer(active.transfer.0.as_ptr()) };
         }
         if self.events.is_current_thread() {
             // Waiting here would wait for ourselves. Reaching this is a bug: a
@@ -272,6 +305,28 @@ impl Drop for AsyncHandle {
 
 /// Completion callback, invoked by libusb on the event thread.
 extern "system" fn on_complete(transfer: *mut libusb_transfer) {
+    // SAFETY: as below. Until the context is taken out, it still belongs to the
+    // transfer, which may therefore be submitted again as it is.
+    let foreign_cancel = unsafe {
+        (*transfer).status == LIBUSB_TRANSFER_CANCELLED && {
+            let context = (*transfer).user_data.cast::<TransferContext>();
+            let shared = (*context).shared.clone();
+            let state = shared.lock();
+            let requested = state.active.get(&(*context).id).is_none_or(|a| a.cancelled);
+            let is_plain_in = (*transfer).endpoint & LIBUSB_ENDPOINT_IN != 0
+                && (*transfer).transfer_type != LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
+            match after_cancel(requested, state.closed, is_plain_in, (*transfer).actual_length) {
+                Cancelled::Report => false,
+                Cancelled::Fail => true,
+                Cancelled::SubmitAgain => {
+                    if libusb_submit_transfer(transfer) == 0 {
+                        return;
+                    }
+                    true
+                },
+            }
+        }
+    };
     // SAFETY: libusb passes back the transfer submitted by `try_submit`, whose
     // `user_data` is the leaked `TransferContext`. libusb is done with both and
     // calls back once per submission, so ownership returns to us (rule 1). The
@@ -288,7 +343,7 @@ extern "system" fn on_complete(transfer: *mut libusb_transfer) {
             .collect();
         let TransferContext { shared, id, buffer, done } = context;
         let result = TransferResult {
-            status: (*transfer).status,
+            status: if foreign_cancel { LIBUSB_TRANSFER_ERROR } else { (*transfer).status },
             actual_length: (*transfer).actual_length.max(0) as usize,
             buffer,
             packets,
@@ -396,6 +451,16 @@ impl Drop for EventLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_requested_cancellations_are_reported_as_such() {
+        assert_eq!(after_cancel(true, false, true, 0), Cancelled::Report);
+        assert_eq!(after_cancel(false, true, true, 0), Cancelled::Report);
+        assert_eq!(after_cancel(false, false, true, 0), Cancelled::SubmitAgain);
+        // Data would be lost or sent twice.
+        assert_eq!(after_cancel(false, false, true, 8), Cancelled::Fail);
+        assert_eq!(after_cancel(false, false, false, 0), Cancelled::Fail);
+    }
 
     #[test]
     fn event_loop_stops_promptly_when_dropped() {

@@ -58,7 +58,8 @@ pub(crate) async fn attach(
         // that a server is unreachable.
         let entry = find(connection.list_devices().await?, busid)?;
         let device = RemoteDevice {
-            host: server.ip().to_string(),
+            // With the interface of a link-local address.
+            host: ServerAddr::from(server).host().to_string(),
             port: server.port(),
             busid: busid.into(),
         };

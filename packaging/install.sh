@@ -15,7 +15,8 @@
 #                          of a download
 #   --purge                with uninstall: also remove keys and settings
 #
-# Run it again to update. Keys, paired computers and settings are kept.
+# Run it again to update. Keys, paired computers and settings are kept. Options
+# that differ from the installed ones are refused instead of replacing them.
 #
 # Works with Raspberry Pi OS and RetroPie, and with Lakka and LibreELEC, whose
 # system is read-only: there everything goes to /storage.
@@ -79,6 +80,8 @@ parse_arguments() {
 
 detect_system() {
     bin=/usr/local/bin
+    # macOS only: owned by root, as are all folders above it.
+    programs_dir=/Library/PrivilegedHelperTools
     units=/etc/systemd/system
     state=/var/lib/anyplug
     options_file=/etc/anyplug/server.env
@@ -176,7 +179,46 @@ check() { # NAME
     [ -f "$work/$1/$file" ] || die "$file is missing from the download. Nothing was changed"
 }
 
+# Replacing the options could drop an --allow, and so share every device.
+check_options() {
+    wanted=$(server_options)
+    [ -n "$wanted" ] || return 0
+    if [ "$system" = macos ]; then
+        file=/Library/LaunchDaemons/$LAUNCHD_LABEL.plist
+        [ -f "$file" ] || return 0
+        current=$(sed -n "s|.*<string>$programs_dir/usbip-server</string>||p" "$file" |
+            sed -e 's|</string><string>| |g' -e 's|<[^>]*>||g')
+    else
+        file=$options_file
+        [ -f "$file" ] || return 0
+        current=$(sed -n 's/^ANYPLUG_SERVER_OPTIONS=//p' "$file" | tail -n 1 | tr -d "\"'")
+    fi
+    if [ -n "$current" ] && [ "$current" != "$wanted" ]; then
+        die "the server is already set up with other options: $current
+Change them in $file, or delete it and run this again. Nothing was changed"
+    fi
+}
+
+server_options() {
+    options=''
+    [ "$tailscale" = no ] || options=' --tailscale'
+    for id in $allow; do options="$options --allow $id"; done
+    printf '%s' "${options# }"
+}
+
 install_program() { # NAME
+    if [ "$system" = macos ]; then
+        # The service runs as root, and Homebrew gives /usr/local/bin to a user,
+        # who could replace the program there.
+        mkdir -p "$programs_dir" "$bin"
+        cp "$work/$1/$1" "$programs_dir/$1.new"
+        chown root:wheel "$programs_dir/$1.new"
+        chmod 755 "$programs_dir/$1.new"
+        mv "$programs_dir/$1.new" "$programs_dir/$1"
+        ln -sf "$programs_dir/$1" "$bin/$1"
+        say "Installed $programs_dir/$1"
+        return
+    fi
     mkdir -p "$bin"
     # Replaced as a whole, since the old one may be running.
     cp "$work/$1/$1" "$bin/$1.new"
@@ -196,16 +238,14 @@ install_program() { # NAME
 # --- Settings and services ----------------------------------------------------
 
 write_server_options() {
-    options=''
-    [ "$tailscale" = no ] || options=' --tailscale'
-    for id in $allow; do options="$options --allow $id"; done
+    options=$(server_options)
     if [ -f "$options_file" ] && [ -z "$options" ]; then return; fi
     mkdir -p "$(dirname "$options_file")"
     cat >"$options_file" <<EOF
 # Options for the usbip-server service; "usbip-server --help" lists them.
 # Example: ANYPLUG_SERVER_OPTIONS="--allow 046d:c261 --tailscale"
 # Afterwards: ${sudo}systemctl restart usbip-server
-ANYPLUG_SERVER_OPTIONS="${options# }"
+ANYPLUG_SERVER_OPTIONS="$options"
 EOF
 }
 
@@ -255,7 +295,7 @@ install_launchd_service() {
     for id in $allow; do options="$options<string>--allow</string><string>$id</string>"; done
     # Without options, keep those of the installed one.
     if [ ! -f "$target" ] || [ -n "$options" ]; then
-        sed "s|<string>/usr/local/bin/usbip-server</string>|&$options|" \
+        sed "s|<string>$programs_dir/usbip-server</string>|&$options|" \
             "$work/usbip-server/$LAUNCHD_LABEL.plist" >"$target"
     fi
     chown root:wheel "$target"
@@ -292,6 +332,7 @@ install_all() {
         say "This system does not run systemd, so nothing will start at boot."
         service=no
     fi
+    if [ "$service" = yes ] && [ "$action" != client ]; then check_options; fi
     work=$(mktemp -d)
     trap 'rm -rf "${work:?}"' EXIT
     vhci_missing=no failed=''
@@ -349,7 +390,7 @@ next_steps() {
 uninstall() {
     if [ "$system" = macos ]; then
         launchctl bootout "system/$LAUNCHD_LABEL" 2>/dev/null || true
-        rm -f "/Library/LaunchDaemons/${LAUNCHD_LABEL:?}.plist"
+        rm -f "/Library/LaunchDaemons/${LAUNCHD_LABEL:?}.plist" "${programs_dir:?}/usbip-server"
     elif uses_systemd; then
         for name in usbip-server usbip-client; do
             [ -f "$units/$name.service" ] || continue

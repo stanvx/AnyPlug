@@ -94,7 +94,7 @@ else that is needed. File it as an
     AnyPlug > Install Service* as administrator, and pair with the code it shows.
     *Expected:* a Linux client can connect it, also after restarting Windows
     without logging in. *Record:* the output of `anyplug devices` and
-    `%PROGRAMDATA%\AnyPlug\service.log`.
+    `%SystemRoot%\System32\config\systemprofile\AppData\Roaming\AnyPlug\service.log` (as administrator).
 
 12. **Update and remove.** Run the installer again, then uninstall and install.
     *Expected:* `anyplug paired --service` (as administrator) still lists the

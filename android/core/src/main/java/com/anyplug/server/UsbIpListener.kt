@@ -4,12 +4,15 @@ import com.anyplug.pairing.ClientAccess
 import com.anyplug.pairing.PublicKey
 import com.anyplug.protocol.UsbIpWire
 import java.io.BufferedInputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -36,6 +39,9 @@ class UsbIpListener(
 
     private val lock = Any()
     private val clients = HashSet<Socket>()
+
+    /** Connections that have not asked for something they may have yet. */
+    private val handshakes = HashMap<Socket, HandshakeInput>()
 
     /** Who uses the device or the list right now. The key is null without pairing. */
     private val users = HashMap<Socket, PublicKey?>()
@@ -110,16 +116,53 @@ class UsbIpListener(
     private fun isClosed(): Boolean = synchronized(lock) { closed }
 
     private fun register(socket: Socket): Boolean = synchronized(lock) {
-        if (closed || clients.size >= MAX_CLIENTS) false else clients.add(socket)
+        // One computer must not take the room of all others by saying nothing.
+        val unfinished = handshakes.keys.count { it.inetAddress == socket.inetAddress }
+        if (closed || clients.size >= MAX_CLIENTS || unfinished >= MAX_HANDSHAKES_PER_ADDRESS) {
+            return false
+        }
+        handshakes[socket] = HandshakeInput(socket)
+        clients.add(socket)
+    }
+
+    private fun endHandshake(socket: Socket) {
+        synchronized(lock) { handshakes.remove(socket) }?.finished = true
+    }
+
+    /** Limits the time until the end of the handshake, not just that of each read. */
+    private class HandshakeInput(private val socket: Socket) :
+        FilterInputStream(socket.getInputStream()) {
+        private val deadline =
+            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS)
+
+        @Volatile
+        var finished = false
+
+        override fun read(): Int {
+            limit()
+            return super.read()
+        }
+
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            limit()
+            return super.read(bytes, offset, length)
+        }
+
+        private fun limit() {
+            if (finished) return
+            val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (left <= 0) throw SocketTimeoutException("the client took too long")
+            socket.soTimeout = left.toInt()
+        }
     }
 
     private fun handle(socket: Socket) {
         try {
             socket.tcpNoDelay = true
-            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            val input = synchronized(lock) { handshakes[socket] } ?: return
             handshake(
                 socket,
-                BufferedInputStream(socket.getInputStream(), INPUT_BUFFER),
+                BufferedInputStream(input, INPUT_BUFFER),
                 socket.getOutputStream(),
             )
         } catch (e: IOException) {
@@ -131,6 +174,7 @@ class UsbIpListener(
             synchronized(lock) {
                 clients.remove(socket)
                 users.remove(socket)
+                handshakes.remove(socket)
             }
         }
     }
@@ -181,6 +225,7 @@ class UsbIpListener(
             output.write(errorFor(request, UsbIpWire.ST_NA))
             return
         }
+        endHandshake(socket)
         when {
             request.code == UsbIpWire.OP_REQ_DEVLIST -> {
                 output.write(UsbIpWire.encodeDeviceListReply(listOf(describe())))
@@ -241,7 +286,8 @@ class UsbIpListener(
         UsbIpWire.encodeOpCommon(request.code and 0x7FFF, status)
 
     private companion object {
-        const val HANDSHAKE_TIMEOUT_MS = 5_000
+        const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        const val MAX_HANDSHAKES_PER_ADDRESS = 4
         const val INPUT_BUFFER = 64 * 1024
         const val MAX_CLIENTS = 16
         const val CLIENT_JOIN_MS = 3_000L

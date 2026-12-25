@@ -187,12 +187,14 @@ impl Keyring {
     /// identity the first time.
     pub fn open(path: Option<&Path>) -> UsbIpResult<Self> {
         let state = StateDir::open(path)?;
+        // Files are replaced as a whole, so reading needs no lock, and works
+        // where the lock cannot be taken, such as on a read-only disk.
+        if let Some(identity) = read_identity(&state)? {
+            return Ok(Self { state, identity });
+        }
         let _lock = state.lock()?;
-        let identity = match state.read(IDENTITY_FILE)? {
-            Some(text) => {
-                let stored: StoredIdentity = parse(&text, IDENTITY_FILE)?;
-                Identity { private: from_hex(&stored.private)?, public: stored.public }
-            },
+        let identity = match read_identity(&state)? {
+            Some(identity) => identity,
             None => {
                 let identity = Identity::generate()?;
                 let stored =
@@ -202,6 +204,19 @@ impl Keyring {
             },
         };
         Ok(Self { state, identity })
+    }
+
+    /// Whether there are keys in `path`, or in the default directory. True also
+    /// if that cannot be determined, for example without permission.
+    pub fn may_exist(path: Option<&Path>) -> bool {
+        let path = match path {
+            Some(path) => path.to_path_buf(),
+            None => match crate::state::default_path() {
+                Ok(path) => path,
+                Err(_) => return false,
+            },
+        };
+        [IDENTITY_FILE, PEERS_FILE].iter().any(|file| path.join(file).try_exists().unwrap_or(true))
     }
 
     pub fn identity(&self) -> &Identity {
@@ -279,6 +294,12 @@ impl Keyring {
     fn write_peers(&self, peers: &Peers) -> UsbIpResult<()> {
         self.state.write(PEERS_FILE, &to_json(peers)?)
     }
+}
+
+fn read_identity(state: &StateDir) -> UsbIpResult<Option<Identity>> {
+    let Some(text) = state.read(IDENTITY_FILE)? else { return Ok(None) };
+    let stored: StoredIdentity = parse(&text, IDENTITY_FILE)?;
+    Ok(Some(Identity { private: from_hex(&stored.private)?, public: stored.public }))
 }
 
 // Pairing, server side.
@@ -447,6 +468,21 @@ mod tests {
         assert_eq!(first.identity().public(), second.identity().public());
         assert_eq!(first.identity().private, second.identity().private);
         assert!(!format!("{second:?}").contains(&to_hex(&first.identity().private)));
+    }
+
+    #[test]
+    fn existing_keys_need_no_lock() {
+        let (dir, first) = keyring();
+        // Cannot be opened for writing, as on a read-only disk.
+        std::fs::remove_file(dir.path().join("lock")).unwrap();
+        std::fs::create_dir(dir.path().join("lock")).unwrap();
+        let second = Keyring::open(Some(dir.path())).unwrap();
+        assert_eq!(first.identity().public(), second.identity().public());
+        assert!(second.peers(Role::Server).unwrap().is_empty());
+        assert!(second.add_client(key(), "x").is_err());
+
+        assert!(Keyring::may_exist(Some(dir.path())));
+        assert!(!Keyring::may_exist(Some(&dir.path().join("missing"))));
     }
 
     #[test]

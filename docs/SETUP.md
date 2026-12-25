@@ -192,7 +192,7 @@ cargo build --release -p usbip-server
 sudo packaging/install.sh server --from target/release
 ```
 
-It installs `/usr/local/bin/usbip-server` and starts it now and at every boot. Add `--allow 046d:c261` to share only some devices, or `--no-service` and start it yourself with `sudo usbip-server`. Run it again to update; `uninstall` removes it and keeps the keys. The log is `/var/log/anyplug-server.log`.
+It installs `usbip-server` to `/Library/PrivilegedHelperTools`, with a link in `/usr/local/bin`, and starts it now and at every boot. Add `--allow 046d:c261` to share only some devices, or `--no-service` and start it yourself with `sudo usbip-server`. Run it again to update; `uninstall` removes it and keeps the keys. The log is `/var/log/anyplug-server.log`.
 
 `sudo usbip-server pair` lets another computer in, see [Pairing](#pairing).
 

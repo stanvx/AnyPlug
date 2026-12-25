@@ -23,11 +23,13 @@ use usbip_server::api::{self, DeviceLister, DiscoveredServer, MdnsBrowser, Remot
 use usbip_server::usb_backend::make_test_entry;
 use usbip_server::ExportRegistry;
 
-/// Serialise env-var manipulation across tests so they don't trip each other up.
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn access() -> usbip_server::api_access::ApiAccess {
-    usbip_server::api_access::ApiAccess::new("test-token".into(), &[], &[]).unwrap()
+    usbip_server::api_access::ApiAccess::new(
+        usbip_server::api_access::TokenSource::Fixed("test-token".into()),
+        &[],
+        &[],
+    )
+    .unwrap()
 }
 
 // ── Fakes ───────────────────────────────────────────────────────────
@@ -154,27 +156,6 @@ async fn post_json(
         .header("authorization", "Bearer test-token")
         .uri(path)
         .method("POST")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap();
-    let resp = router.oneshot(req).await.unwrap();
-    let status = resp.status();
-    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .unwrap_or_else(|e| panic!("JSON parse error: {} — body: {:?}", e, body_bytes));
-    (status, json)
-}
-
-async fn put_json(
-    router: axum::Router,
-    path: &str,
-    body: &serde_json::Value,
-) -> (StatusCode, serde_json::Value) {
-    let req = axum::http::Request::builder()
-        .header("host", "localhost")
-        .header("authorization", "Bearer test-token")
-        .uri(path)
-        .method("PUT")
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(body).unwrap()))
         .unwrap();
@@ -479,71 +460,6 @@ async fn disconnect_then_reconnect_round_trip() {
     );
 }
 
-/// `PUT /api/config` rejects out-of-range ports (0 and >65535) with a
-/// 400 + structured `ApiErrorResponse`.
-#[tokio::test]
-async fn put_config_rejects_out_of_range_ports() {
-    let browser = Arc::new(FakeBrowser::new(vec![]));
-    let router = test_app_with_browser(browser);
-
-    let (status, body) = put_json(
-        router,
-        "/api/config",
-        &serde_json::json!({"bind_address": "0.0.0.0", "port": 0, "api_port": 3241}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "port=0 must be rejected (got body={body})");
-    assert!(body["correlation_id"].is_string(), "structured error must have correlation_id");
-    assert!(body["category"].is_string(), "category must be present");
-    assert!(body["message"].is_string(), "message must be present");
-
-    let router = test_app_with_browser(Arc::new(FakeBrowser::new(vec![])));
-    let (status, body) = put_json(
-        router,
-        "/api/config",
-        &serde_json::json!({"bind_address": "0.0.0.0", "port": 70000, "api_port": 3241}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "port=70000 must be rejected (got body={body})");
-    assert!(body["correlation_id"].is_string());
-}
-
-/// `PUT /api/config` writes a TOML file that `load_config()` re-reads on
-/// the next process — round-trip persistence.
-#[tokio::test]
-async fn put_config_persists_and_reloads() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = tmp.path().join("server.toml");
-
-    let _guard = ENV_LOCK.lock().await;
-    unsafe { std::env::set_var("ANYPLUG_CONFIG_PATH", &cfg_path) };
-
-    let browser = Arc::new(FakeBrowser::new(vec![]));
-    let router = test_app_with_browser(browser);
-
-    let (status, _body) = put_json(
-        router,
-        "/api/config",
-        &serde_json::json!({"bind_address": "127.0.0.1", "port": 5555, "api_port": 6666, "encryption_enabled": true}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    let text = std::fs::read_to_string(&cfg_path).expect("config file written");
-    assert!(text.contains("5555"), "port must be in the TOML file: {text}");
-    assert!(text.contains("6666"), "api_port must be in the TOML file: {text}");
-    assert!(text.contains("127.0.0.1"), "bind_address must be in the TOML file: {text}");
-    assert!(text.contains("true"), "encryption_enabled must be in the TOML file: {text}");
-
-    let loaded = api::load_config();
-    assert_eq!(loaded.port, 5555);
-    assert_eq!(loaded.api_port, 6666);
-    assert_eq!(loaded.bind_address, "127.0.0.1");
-    assert!(loaded.encryption_enabled);
-
-    unsafe { std::env::remove_var("ANYPLUG_CONFIG_PATH") };
-}
-
 /// `/api/events` WS clients receive `latency` text frames broadcast on
 /// the `AppState` channel.
 #[tokio::test]
@@ -665,8 +581,12 @@ async fn request(
         latency_tx: api::new_latency_sender(),
     };
     let origins = ["http://console.example".to_string()];
-    let access =
-        usbip_server::api_access::ApiAccess::new("test-token".into(), &[], &origins).unwrap();
+    let access = usbip_server::api_access::ApiAccess::new(
+        usbip_server::api_access::TokenSource::Fixed("test-token".into()),
+        &[],
+        &origins,
+    )
+    .unwrap();
     let mut request = axum::http::Request::builder().method(method).uri(path);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -735,22 +655,17 @@ async fn allowed_web_sites_get_cors_headers() {
     assert_eq!(request("GET", "/api/status", &[HOST, TOKEN, own]).await.0, StatusCode::OK);
 }
 
+/// Who may connect is decided on the command line. The API once pretended to
+/// change it.
 #[tokio::test]
-async fn put_config_rejects_bad_addresses_and_equal_ports() {
-    let _guard = ENV_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("ANYPLUG_CONFIG_PATH", dir.path().join("server.toml")) };
-    for body in [
-        serde_json::json!({"bind_address": "1.2.3"}),
-        serde_json::json!({"bind_address": "a b"}),
-        serde_json::json!({"bind_address": "x\ny"}),
-        serde_json::json!({"bind_address": ""}),
-        serde_json::json!({"port": 3241}),
-    ] {
-        let router = test_app_with_browser(Arc::new(FakeBrowser::new(vec![])));
-        let (status, _) = put_json(router, "/api/config", &body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    }
-    assert!(!dir.path().join("server.toml").exists());
-    unsafe { std::env::remove_var("ANYPLUG_CONFIG_PATH") };
+async fn the_configuration_cannot_be_changed() {
+    let router = test_app_with_browser(Arc::new(FakeBrowser::new(vec![])));
+    let request = axum::http::Request::put("/api/config")
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"encryption_enabled":true}"#))
+        .unwrap();
+    let status = router.oneshot(request).await.unwrap().status();
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }

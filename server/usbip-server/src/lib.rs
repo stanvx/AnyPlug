@@ -30,6 +30,7 @@ pub mod metrics;
 mod outbox;
 #[cfg(feature = "desktop")]
 pub mod pairing_cli;
+mod pending;
 pub mod server;
 pub mod session;
 pub mod usb;

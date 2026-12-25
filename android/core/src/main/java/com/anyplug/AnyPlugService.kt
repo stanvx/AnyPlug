@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.wifi.WifiManager
 import android.os.Binder
@@ -240,9 +241,7 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
         if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED &&
             currentMode == Mode.AWAITING_DEVICE) {
             val device = intent.usbDeviceExtra()
-            if (device != null &&
-                device.vendorId == lastSharedVid &&
-                device.productId == lastSharedPid) {
+            if (device != null && isLastShared(device)) {
                 val name = device.productName ?: device.deviceName
                 Log.i("AnyPlugService", "Reconnected: auto-restarting server for $name")
                 startServer(name, lastSharedVid, lastSharedPid)
@@ -343,6 +342,10 @@ class AnyPlugService : LifecycleService(), WakeLockManager {
      * Example: "Server — sharing USB Drive" or "Client — using 1-1 from 192.168.1.5"
      */
     fun getModeText(): String = modeText(currentMode, sharedDeviceName)
+
+    /** Whether the user chose to share this kind of device, so it may be shared again unasked. */
+    fun isLastShared(device: UsbDevice): Boolean =
+        device.vendorId == lastSharedVid && device.productId == lastSharedPid
 
     /** The name of the device currently being exported, or empty when idle. */
     fun getSharedDeviceName(): String = sharedDeviceName

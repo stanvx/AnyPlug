@@ -27,7 +27,11 @@ use crate::vhci::RemoteDevice;
 /// Time for the driver to connect and ask for the device.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Connections that may be waiting to send their request at the same time.
-const MAX_PENDING: usize = 16;
+///
+/// The driver sends its request at once. Whoever connects without doing so only
+/// occupies one of these for [`REQUEST_TIMEOUT`].
+const MAX_PENDING: usize = 256;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const BUFFER_SIZE: usize = 64 * 1024;
 
 pub(crate) struct LoopbackRelay {
@@ -92,7 +96,15 @@ async fn accept(listener: &TcpListener, request: &[u8]) -> UsbIpResult<TcpStream
     loop {
         tokio::select! {
             accepted = listener.accept(), if pending.len() < MAX_PENDING => {
-                let (stream, _) = accepted?;
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    // Such as a connection that was reset meanwhile.
+                    Err(e) => {
+                        warn!("accepting a local connection failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    },
+                };
                 let request = request.to_vec();
                 pending.spawn(async move { check_request(stream, &request).await });
             },
@@ -108,7 +120,7 @@ async fn check_request(mut stream: TcpStream, expected: &[u8]) -> Option<TcpStre
     stream.set_nodelay(true).ok()?;
     let mut request = vec![0u8; expected.len()];
     let read = stream.read_exact(&mut request);
-    tokio::time::timeout(Duration::from_secs(2), read).await.ok()?.ok()?;
+    tokio::time::timeout(REQUEST_TIMEOUT, read).await.ok()?.ok()?;
     // Compared without an early exit, although timing it over a new connection
     // per guess would hardly be practical.
     let difference = request.iter().zip(expected).fold(0, |acc, (a, b)| acc | (a ^ b));

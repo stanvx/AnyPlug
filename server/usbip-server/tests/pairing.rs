@@ -270,3 +270,40 @@ async fn report_latency() {
         imported.detach().await;
     }
 }
+
+/// Otherwise somebody else could answer at the address of a paired server.
+#[tokio::test]
+async fn unreadable_keys_do_not_lead_to_an_unprotected_connection() {
+    let setup = Setup::new(open_to_all()).await;
+    let client = setup.paired().await;
+    let peers = setup.state.path().join("peers.json");
+    std::fs::rename(&peers, setup.state.path().join("moved")).unwrap();
+    // Reading a directory fails for root too, unlike missing permissions.
+    std::fs::create_dir(&peers).unwrap();
+    assert!(client.list_remote_devices(setup.server.addr).await.is_err());
+}
+
+#[tokio::test]
+async fn silent_connections_do_not_keep_paired_clients_out() {
+    let setup = Setup::new(ServerConfig::default()).await;
+    let client = setup.paired().await;
+    let mut idle = Vec::new();
+    for _ in 0..64 {
+        idle.push(TcpStream::connect(setup.server.addr).await.unwrap());
+    }
+    // Those beyond the limit are dropped instead of waiting.
+    let mut dropped = 0;
+    for stream in &mut idle {
+        let mut byte = [0u8; 1];
+        let read = stream.read(&mut byte);
+        if tokio::time::timeout(Duration::from_millis(50), read).await.is_ok() {
+            dropped += 1;
+        }
+    }
+    assert_eq!(dropped, 48);
+    drop(idle);
+    let start = Instant::now();
+    while client.list_remote_devices(setup.server.addr).await.is_err() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}

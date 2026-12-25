@@ -18,7 +18,11 @@ struct FakeSysfs {
 impl FakeSysfs {
     fn new(status: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let backend = LinuxVhciBackend { sysfs: dir.path().into() };
+        let backend = LinuxVhciBackend {
+            sysfs: dir.path().into(),
+            records: Some(dir.path().join("attached")),
+            attached: Mutex::default(),
+        };
         let fake = Self { dir, backend };
         fake.set("status", &format!("{HEADER}{status}"));
         fake.set("attach", "");
@@ -59,9 +63,15 @@ fn parses_kernel_status() {
     assert_eq!(
         ports,
         [
-            PortStatus { hub: Hub::High, number: 0, state: PORT_USED, devid: 0x0003_0002 },
-            PortStatus { hub: Hub::High, number: 1, state: PORT_FREE, devid: 0 },
-            PortStatus { hub: Hub::Super, number: 8, state: PORT_FREE, devid: 0 },
+            PortStatus {
+                hub: Hub::High,
+                number: 0,
+                state: PORT_USED,
+                devid: 0x0003_0002,
+                sockfd: 5
+            },
+            PortStatus { hub: Hub::High, number: 1, state: PORT_FREE, devid: 0, sockfd: 0 },
+            PortStatus { hub: Hub::Super, number: 8, state: PORT_FREE, devid: 0, sockfd: 0 },
         ]
     );
 }
@@ -143,4 +153,72 @@ fn detach_writes_port_and_waits_for_release() {
         fake.backend.detach(&port).unwrap();
     });
     assert_eq!(fake.get("detach"), "3");
+}
+
+fn tcp_stream() -> AttachStream {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    AttachStream::Tcp(TcpStream::connect(listener.local_addr().unwrap()).unwrap())
+}
+
+const FREE: &str = "hs  0000 004 000 00000000 000000 0-0\n";
+
+#[test]
+fn only_devices_of_dead_processes_are_abandoned() {
+    let fake = FakeSysfs::new(FREE);
+    let directory = fake.dir.path().join("attached");
+    let files = || fs::read_dir(&directory).unwrap().count();
+
+    // A relay ends with the process, so nothing needs to be written down.
+    fake.backend.attach(unix_stream(), &entry(3)).unwrap();
+    assert!(!directory.exists());
+
+    let port = fake.backend.attach(tcp_stream(), &entry(3)).unwrap();
+    assert_eq!(files(), 1);
+    assert_eq!(records::take_abandoned(&directory).unwrap(), []);
+
+    // Being killed releases the lock but leaves the file.
+    let path = fs::read_dir(&directory).unwrap().next().unwrap().unwrap().path();
+    let text = fs::read_to_string(&path).unwrap();
+    fake.backend.detach(&port).unwrap();
+    assert_eq!(files(), 0);
+    fs::write(&path, &text).unwrap();
+    let abandoned = records::take_abandoned(&directory).unwrap();
+    assert_eq!((abandoned[0].port, abandoned[0].devid), (0, 0x0003_0002));
+    assert_eq!(files(), 0);
+
+    // From before a restart of the computer.
+    fs::write(&path, "another-boot 0 1 2").unwrap();
+    assert_eq!(records::take_abandoned(&directory).unwrap(), []);
+    assert_eq!(files(), 0);
+}
+
+#[test]
+fn abandoned_devices_are_detached_unless_the_port_was_reused() {
+    let abandoned = Attached { port: 0, devid: 0x0003_0002, sockfd: 9 };
+    for (line, detached) in [
+        ("hs  0000 006 003 00030002 000009 1-1\n", "0"),
+        ("hs  0000 006 003 00030002 000003 1-1\n", ""),
+        ("hs  0000 006 003 00090009 000009 1-1\n", ""),
+        (FREE, ""),
+    ] {
+        let fake = FakeSysfs::new(line);
+        let directory = fake.dir.path().join("attached");
+        let record = records::record(&directory, abandoned).unwrap();
+        let path = fs::read_dir(&directory).unwrap().next().unwrap().unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        drop(record);
+        fs::write(&path, text).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                while fake.get("detach").is_empty() && start.elapsed() < Duration::from_millis(200)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                fake.set("status", &format!("{HEADER}{FREE}"));
+            });
+            fake.backend.detach_abandoned();
+        });
+        assert_eq!(fake.get("detach"), detached, "{line}");
+    }
 }

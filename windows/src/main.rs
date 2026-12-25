@@ -310,12 +310,13 @@ fn check_driver() -> anyhow::Result<()> {
 }
 
 /// A service has no console, so it logs to
-/// `%ProgramData%\AnyPlug\service.log`, which starts over with each run.
+/// `service.log` next to its keys, which starts over with each run. In
+/// `%ProgramData%` any user could prepare a folder that redirects the file.
 fn init_logging(service: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
     let file = service.then(|| {
-        let folder = std::path::PathBuf::from(std::env::var_os("ProgramData")?).join("AnyPlug");
+        let folder = service::state_dir().ok()?;
         std::fs::create_dir_all(&folder).ok()?;
         std::fs::File::create(folder.join("service.log")).ok()
     });

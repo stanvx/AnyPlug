@@ -7,7 +7,7 @@
     <string>io.github.stanvx.anyplug.server</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/usbip-server</string>
+        <string>/Library/PrivilegedHelperTools/usbip-server</string>
         <!-- Without further arguments every USB device of this Mac can be
              imported. docs/SETUP.md shows how to choose devices. -->
     </array>

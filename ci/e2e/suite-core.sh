@@ -90,6 +90,22 @@ test_server_killed_while_attached() {
     wait_until 5 vhci_idle || fail "a vhci port is still in use after the server died"
 }
 
+# The kernel owns an unencrypted connection, so the device outlives the client.
+# The next start of the client has to detach it.
+test_client_killed_while_attached() {
+    attach_hid
+    check_hid_in 5
+    kill -KILL "${CLIENT}"
+    wait_until 5 gone "${CLIENT}"
+    has_device vhci_hcd "${HID_ID}" || fail "the device is gone, so this tests nothing"
+    client_connect 99-9
+    wait_until 15 gone "${CLIENT}" || fail "usbip-client hangs on a busid that does not exist"
+    wait_until 10 vhci_idle || fail "the device of the killed client is still attached"
+    server_alive "after the client was killed"
+    client_attach "${HID_ID}"
+    check_hid_in 10
+}
+
 # The default address accepts IPv6 as well as IPv4 clients.
 test_import_over_ipv6() {
     gadget_hid

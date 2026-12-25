@@ -70,6 +70,12 @@ sh "${installer}" uninstall
 sh "${installer}" both --from "${binaries}" > /dev/null
 usbip-client list 127.0.0.1 | grep 046d:c261
 
+echo "== Options are never replaced"
+refuses "already set up with other options" sh "${installer}" server --tailscale --from "${binaries}"
+grep -q fake-devices /etc/anyplug/server.env || fail "the options are gone"
+echo 'ANYPLUG_SERVER_OPTIONS="--allow 046d:c261"' > /etc/anyplug/server.env
+sh "${installer}" server --allow 046d:c261 --from "${binaries}" > /dev/null
+
 echo "== --purge removes them"
 sh "${installer}" uninstall --purge
 [[ ! -e /var/lib/anyplug && ! -e /etc/anyplug/server.env ]] || fail "purge left keys or settings"

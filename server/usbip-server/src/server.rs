@@ -44,7 +44,7 @@ use usbip_core::USBIP_VERSION;
 #[cfg(feature = "desktop")]
 use crate::api;
 #[cfg(feature = "desktop")]
-use crate::api_access::{self, ApiAccess, ApiOptions};
+use crate::api_access::{ApiAccess, ApiOptions, TokenSource};
 use crate::bandwidth::BandwidthLimit;
 #[cfg(feature = "desktop")]
 use crate::discovery::{MdnsAdvertiser, MdnsBrowserImpl};
@@ -54,6 +54,7 @@ use crate::hotplug::{HotplugEvent, HotplugMonitor};
 use crate::importer::build_remote_importer;
 use crate::metrics;
 use crate::outbox::WireSink;
+use crate::pending::{PendingClients, PendingGuard};
 use crate::session;
 use crate::usb::UsbDeviceManager;
 use crate::usb_backend::{UsbBackend, UsbSession};
@@ -66,6 +67,10 @@ const REVOCATION_INTERVAL: Duration = Duration::from_secs(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once; further ones wait in the listen backlog.
 const MAX_CONNECTIONS: usize = 256;
+/// Connections of one computer that have not got through the operation phase.
+/// Further ones are dropped, so that a single computer cannot keep the others
+/// out by opening connections and saying nothing.
+const MAX_PENDING_PER_CLIENT: usize = 16;
 const CLASS_MASS_STORAGE: u8 = 0x08;
 
 #[derive(Debug, Clone)]
@@ -134,6 +139,7 @@ pub struct Server {
     /// Missing only if unpaired clients are accepted anyway.
     keyring: Option<Keyring>,
     hotplug: Mutex<Option<HotplugMonitor>>,
+    pending: PendingClients,
     shutdown: CancellationToken,
 }
 
@@ -176,6 +182,7 @@ impl Server {
             config,
             keyring,
             hotplug: Mutex::new(hotplug),
+            pending: PendingClients::new(MAX_PENDING_PER_CLIENT),
             shutdown: CancellationToken::new(),
         })
     }
@@ -190,7 +197,8 @@ impl Server {
     pub async fn run_with_api(&self, options: ApiOptions) -> UsbIpResult<()> {
         let listener = self.bind().await?;
         let state = StateDir::open(self.config.state_dir.as_deref())?;
-        let token = api_access::token(&state, false)?;
+        let token = TokenSource::open(state)?;
+        api::keep_identity();
         let access = ApiAccess::new(token, &options.allowed_hosts, &options.allowed_origins)?;
         let api_listener = listen(&options.bind_address, options.port).await?;
         let address = api_listener.local_addr()?;
@@ -275,7 +283,8 @@ impl Server {
                 accepted = listener.accept(), if clients.len() < MAX_CONNECTIONS => match accepted {
                     // IPv4 clients of a dual-stack socket look like ::ffff:192.0.2.1.
                     Ok((stream, peer)) => match self.start_connection(stream, canonical(peer)) {
-                        Ok(done) => {
+                        Ok(None) => debug!(%peer, "too many unfinished connections, dropping one"),
+                        Ok(Some(done)) => {
                             clients.spawn(async {
                                 let _ = done.await;
                             });
@@ -295,7 +304,7 @@ impl Server {
     }
 
     /// Serve a client on a thread of its own. The receiver resolves when the
-    /// connection has ended.
+    /// connection has ended. Nothing if the client has too many unfinished ones.
     ///
     /// The shared runtime would pass a connection back and forth between its
     /// threads, which adds a wakeup to many URBs. A thread that belongs to one
@@ -304,9 +313,10 @@ impl Server {
         &self,
         stream: TcpStream,
         peer: SocketAddr,
-    ) -> std::io::Result<oneshot::Receiver<()>> {
+    ) -> std::io::Result<Option<oneshot::Receiver<()>>> {
+        let Some(pending) = self.pending.enter(peer.ip()) else { return Ok(None) };
         let stream = stream.into_std()?;
-        let connection = self.connection(peer);
+        let connection = self.connection(peer, pending);
         let (finished, done) = oneshot::channel::<()>();
         std::thread::Builder::new().name("usbip-client".into()).spawn(move || {
             let _finished = finished;
@@ -316,12 +326,13 @@ impl Server {
                 Err(e) => warn!(%peer, "cannot serve client: {e}"),
             }
         })?;
-        Ok(done)
+        Ok(Some(done))
     }
 
     fn connection(
         &self,
         peer: SocketAddr,
+        pending: PendingGuard,
     ) -> impl FnOnce(std::net::TcpStream) -> BoxFuture<'static, ()> + Send + 'static {
         let connection = Connection {
             usb: self.usb.clone(),
@@ -337,7 +348,7 @@ impl Server {
                 metrics::CLIENTS_CONNECTED.inc();
                 // Registers the socket with the runtime of this thread.
                 let result = match TcpStream::from_std(stream) {
-                    Ok(stream) => connection.handle(stream, peer).await,
+                    Ok(stream) => connection.handle(stream, peer, pending).await,
                     Err(e) => Err(e.into()),
                 };
                 if let Err(e) = result {
@@ -431,7 +442,7 @@ impl Server {
             Err(_) => Arc::new(NoopBrowser),
         };
         // Load persisted server_id / server_name first so they survive
-        // restarts; command line settings win for everything else.
+        // restarts; everything else is set on the command line.
         let mut config = api::load_config();
         config.bind_address = self.config.bind_address.clone();
         config.port = self.config.port;
@@ -496,7 +507,12 @@ impl Drop for ActiveExport {
 }
 
 impl Connection {
-    async fn handle(self, stream: TcpStream, peer: SocketAddr) -> UsbIpResult<()> {
+    async fn handle(
+        self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        pending: PendingGuard,
+    ) -> UsbIpResult<()> {
         configure_tcp(&stream, self.config.tcp_nodelay)?;
 
         let opened = tokio::select! {
@@ -506,6 +522,7 @@ impl Connection {
             },
         };
         let Some((reader, mut writer, request, client)) = opened else { return Ok(()) };
+        drop(pending);
 
         match request {
             Request::DeviceList => {

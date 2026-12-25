@@ -17,7 +17,12 @@ use usbip_server::usb_backend::make_test_entry;
 use usbip_server::ExportRegistry;
 
 fn access() -> usbip_server::api_access::ApiAccess {
-    usbip_server::api_access::ApiAccess::new("test-token".into(), &[], &[]).unwrap()
+    usbip_server::api_access::ApiAccess::new(
+        usbip_server::api_access::TokenSource::Fixed("test-token".into()),
+        &[],
+        &[],
+    )
+    .unwrap()
 }
 
 // ── Mock device manager ────────────────────────────────────────────

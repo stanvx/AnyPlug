@@ -30,14 +30,14 @@ use axum::{
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{get, post, put},
+    routing::{get, post},
     Router,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::spawn_blocking;
-use tracing::info;
+use tracing::{debug, info};
 use utoipa::ToSchema;
 
 use usbip_core::address::ServerAddr;
@@ -127,7 +127,8 @@ pub trait RemoteImporter {
     fn abort(&self, busid: &str);
 }
 
-/// Server configuration exposed via the API (secrets redacted).
+/// Server configuration exposed via the API (secrets redacted). It cannot be
+/// changed there: who may connect, and where, is up to the command line.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ApiConfig {
     pub bind_address: String,
@@ -242,7 +243,6 @@ pub fn build_router(state: Arc<AppState>, access: ApiAccess) -> Router {
         .route("/api/status", get(get_status))
         .route("/api/devices", get(get_devices))
         .route("/api/config", get(get_config))
-        .route("/api/config", put(put_config))
         .route("/api/scan", post(post_scan))
         .route("/api/connect", post(post_connect))
         .route("/api/disconnect", post(post_disconnect))
@@ -333,69 +333,15 @@ async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.config.read().await.clone())
 }
 
-/// Validate a port from a `serde_json::Value` (must be a u16).
-fn validate_port(value: &serde_json::Value, field: &str) -> Result<u16, UsbIpError> {
-    let port =
-        value.as_u64().ok_or_else(|| ErrorKind::Protocol(format!("{field} must be an integer")))?;
-    if port == 0 || port > u16::MAX as u64 {
-        return Err(ErrorKind::Protocol(format!("{field} must be in 1..={}", u16::MAX)).into());
+/// Write the configuration file if there is none yet, so that the identity of
+/// this server stays the same. Not essential, hence only logged.
+pub fn keep_identity() {
+    if config_path().exists() {
+        return;
     }
-    Ok(port as u16)
-}
-
-/// An IP address, or a host name of letters, digits, hyphens and dots.
-fn is_host(text: &str) -> bool {
-    let label = |label: &str| {
-        (1..=63).contains(&label.len())
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    };
-    text.parse::<std::net::IpAddr>().is_ok()
-        || (text.len() <= 253
-            && text.split('.').all(label)
-            // Otherwise a mistyped address would pass.
-            && text.bytes().any(|b| b.is_ascii_alphabetic()))
-}
-
-/// `PUT /api/config` — update and persist the server configuration.
-async fn put_config(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ConfigUpdateRequest>,
-) -> impl IntoResponse {
-    // Read the current config; we'll mutate a clone.
-    let mut new_config = state.config.read().await.clone();
-    if let Some(ref v) = req.port {
-        match validate_port(v, "port") {
-            Ok(p) => new_config.port = p,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
-        }
+    if let Err(e) = persist_config(&load_config()) {
+        debug!("the server gets a new id at every start: {}", e.kind());
     }
-    if let Some(ref v) = req.api_port {
-        match validate_port(v, "api_port") {
-            Ok(p) => new_config.api_port = p,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
-        }
-    }
-    if new_config.port == new_config.api_port {
-        let err = ErrorKind::Protocol("port and api_port must differ".into()).into();
-        return error_response(StatusCode::BAD_REQUEST, &err);
-    }
-    if let Some(address) = req.bind_address {
-        if !is_host(&address) {
-            let err = ErrorKind::Protocol("bind_address must be an IP address or host name".into());
-            return error_response(StatusCode::BAD_REQUEST, &err.into());
-        }
-        new_config.bind_address = address;
-    }
-    if let Some(e) = req.encryption_enabled {
-        new_config.encryption_enabled = e;
-    }
-    if let Err(e) = persist_config(&new_config) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
-    *state.config.write().await = new_config.clone();
-    Json(new_config).into_response()
 }
 
 /// Persist `ApiConfig` to disk at the platform-specific config path.
@@ -459,20 +405,6 @@ pub(crate) struct ScanRequest {
     /// Browse timeout in seconds. Default 5, clamped to [1, 30].
     #[serde(default)]
     pub timeout_secs: Option<u32>,
-}
-
-/// Request body for `PUT /api/config`.
-///
-/// Uses `serde_json::Value` for `port` / `api_port` so an out-of-range
-/// value (e.g. 0 or 70000) is caught here and turned into a structured
-/// 400 response, instead of failing JSON deserialization with a plain
-/// 422.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub(crate) struct ConfigUpdateRequest {
-    pub bind_address: Option<String>,
-    pub port: Option<serde_json::Value>,
-    pub api_port: Option<serde_json::Value>,
-    pub encryption_enabled: Option<bool>,
 }
 
 /// `POST /api/scan` — discover USB/IP servers on the LAN via mDNS.
